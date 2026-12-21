@@ -18,13 +18,13 @@
 
 直接把下面这段提示词复制发给 Codex 桌面端即可完成安装：
 
-> 请运行 `npx -y codex-canary install` 安装静默降级哨兵，并告诉我改了哪些文件（它会在 `~/.codex/hooks.json` 注册 `PostToolUse` 和 `Stop` 钩子、安装一个内置 `codex-canary` 技能，并先备份 `~/.codex/config.toml` 再把 `model_reasoning_summary` 设为 `"detailed"` 以开启单步加速检测；如果不想改 `config.toml` 就加上 `--no-summary-config`）。装完提醒我去 `/hooks` 点一次信任。
+> 请运行 `npx -y codex-canary install` 安装静默降级哨兵，并告诉我改了哪些文件（它会在 `~/.codex/hooks.json` 注册 `PostToolUse` 和 `Stop` 钩子、安装默认非常驻不占上下文的 `$codex-canary` 技能，并先备份 `~/.codex/config.toml` 再把 `model_reasoning_summary` 设为 `"detailed"` 以开启单步加速检测；如果不想改 `config.toml` 就加上 `--no-summary-config`）。装完提醒我去 `/hooks` 点一次信任。
 
 在 Codex 桌面端弹窗或 `/hooks` 里点一次 **Trust（信任）** 后，以后完全不用再碰终端：
 - **自动告警（三重通道）**：一旦检出高置信降级，Codex 界面 Hook 提示 + 系统桌面弹窗通知（macOS / Linux / Windows）+ 对话内一次性提醒会同步触发。
-- **自然语言随时查/实锤**：装好的内置 Skill 会自动接管，直接在桌面端聊天框里说：
-  - **“帮我看看最近模型有没有被降级”**（跑纯离线 `report`，0 请求）
-  - **“跑一下 codex-canary verify 实锤核验”**（发 1 次静音 WAV 音频探针核验）
+- **按需显式唤起（零上下文污染）**：内置 Skill 默认设为非常驻（同时写入 Codex 的 `allow_implicit_invocation: false` 与跨 Agent 的 `disable-model-invocation: true`），平时不进入模型上下文；需要时在聊天框里手动输入：
+  - **`$codex-canary`**（查看纯离线 `report`，0 请求）
+  - **`$codex-canary verify`**（发 1 次静音 WAV 音频探针实锤核验）
 
 ---
 

@@ -250,7 +250,9 @@ async function main() {
       `  Hooks    : ${res.hooksResult.hooksJsonPath} (${res.hooksResult.events.join(", ")})`
     );
     if (res.skillPath) {
-      console.log(`  Skill    : ${res.skillPath} (Desktop App chat-ready)`);
+      console.log(
+        `  Skill    : ${res.skillPath} (explicit-only via $codex-canary, zero context overhead)`
+      );
     }
     if (res.summaryResult.skipped) {
       console.log(

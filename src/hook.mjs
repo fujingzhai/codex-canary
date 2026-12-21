@@ -129,8 +129,8 @@ export function handleHookEvent(hookInput, options = {}) {
       : "[codex-canary] Routing anomaly";
   const systemMessage =
     audit.status === "DEGRADED"
-      ? `${tag} (${acct}): session behavior matches cheaper fallback (gpt-5.6-luna) instead of ${requestedModel || "gpt-6.3-astra"} — ${metricsSummary}. Ask Codex to run "codex-canary verify" (or run it in terminal) for a 1-request audio proof.`
-      : `${tag} (${acct}): unusual reasoning telemetry (${metricsSummary}). Keep watching or run "codex-canary verify" to confirm.`;
+      ? `${tag} (${acct}): session behavior matches cheaper fallback (gpt-5.6-luna) instead of ${requestedModel || "gpt-6.3-astra"} — ${metricsSummary}. Type "$codex-canary verify" in chat (or run "codex-canary verify") for a 1-request audio proof.`
+      : `${tag} (${acct}): unusual reasoning telemetry (${metricsSummary}). Keep watching or type "$codex-canary verify" to confirm.`;
 
   // Record alert timestamps before external notifications
   if (shouldNotifyExternal) {

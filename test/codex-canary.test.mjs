@@ -402,6 +402,15 @@ test("installCanary and uninstallCanary full roundtrip in isolated CODEX_HOME", 
 
   assert.ok(fs.existsSync(installed.entryPath));
   assert.ok(fs.existsSync(installed.skillPath));
+  assert.ok(fs.existsSync(installed.skillPolicyPath));
+  assert.ok(
+    fs.readFileSync(installed.skillPath, "utf8").includes("disable-model-invocation: true")
+  );
+  assert.ok(
+    fs
+      .readFileSync(installed.skillPolicyPath, "utf8")
+      .includes("allow_implicit_invocation: false")
+  );
   assert.ok(fs.existsSync(path.join(codexHome, "hooks.json")));
   assert.ok(fs.readFileSync(path.join(codexHome, "config.toml"), "utf8").includes('model_reasoning_summary = "detailed"'));
 

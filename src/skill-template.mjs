@@ -1,7 +1,8 @@
 export function buildSkillMarkdown(runnerCommand) {
   return `---
 name: codex-canary
-description: Audit whether OpenAI Codex is silently routing flagship models (e.g. gpt-6.3-astra) to a cheaper fallback model (e.g. gpt-5.6-luna). Use when the user asks to check model downgrade status, view routing audit reports, verify routing with an audio probe, or configure/uninstall codex-canary.
+disable-model-invocation: true
+description: Audit whether OpenAI Codex is silently routing flagship models (e.g. gpt-6.3-astra) to a cheaper fallback model (e.g. gpt-5.6-luna). Invoke explicitly via $codex-canary to inspect routing reports, run a 1-request audio probe, or configure/uninstall codex-canary.
 ---
 
 # codex-canary
@@ -40,5 +41,15 @@ Run the installed local runtime directly (no internet needed for offline audits)
 
 1. Never run \`verify\` automatically on a schedule or without user intent; always start with offline \`report\` unless the user explicitly asked for active verification.
 2. Present the metrics clearly (reasoning-to-output ratio \`R/O\`, 0-reasoning skip rate, reasoning tok/s, and any low-token reasoning summary triggers) alongside the verdict.
+`;
+}
+
+export function buildOpenAiYaml() {
+  return `interface:
+  display_name: "Codex Canary"
+  short_description: "Audit & verify Codex silent model downgrades"
+  default_prompt: "Use $codex-canary to run an offline routing audit report."
+policy:
+  allow_implicit_invocation: false
 `;
 }

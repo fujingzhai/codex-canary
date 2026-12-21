@@ -14,13 +14,13 @@ Existing verification tools (Dubias fingerprinting, audio capability probes) req
 
 You do **not** need to open a terminal to install or use `codex-canary`. Just paste this prompt into Codex Desktop App:
 
-> Install `codex-canary` by running `npx -y codex-canary install`. Explain what files it updated (it registers `PostToolUse` and `Stop` hooks in `~/.codex/hooks.json`, installs a local `codex-canary` skill, and sets `model_reasoning_summary = "detailed"` in `~/.codex/config.toml` after creating a backup so single-step detection works—if I don't want `config.toml` touched, pass `--no-summary-config`). Then remind me to approve the hook once in `/hooks`.
+> Install `codex-canary` by running `npx -y codex-canary install`. Explain what files it updated (it registers `PostToolUse` and `Stop` hooks in `~/.codex/hooks.json`, installs an explicit-only `$codex-canary` skill that does not load into normal context, and sets `model_reasoning_summary = "detailed"` in `~/.codex/config.toml` after creating a backup so single-step detection works—if I don't want `config.toml` touched, pass `--no-summary-config`). Then remind me to approve the hook once in `/hooks`.
 
 After clicking **Trust** once in Codex Desktop App:
 - **Automatic alerts (zero commands):** Whenever a silent downgrade signature appears, `codex-canary` alerts you via Codex's native hook warning, an OS desktop notification (macOS / Linux / Windows), and an in-chat notice.
-- **Check or verify in plain English:** Because `install` includes a built-in Codex Skill, simply ask Codex in chat:
-  - *"Check if my Codex model is being downgraded"* (runs offline `report`, 0 API requests)
-  - *"Run codex-canary verify to confirm my routing"* (runs 1 lightweight audio capability probe)
+- **Check or verify in chat (zero context overhead):** `install` registers an **explicit-only** skill (`allow_implicit_invocation: false` in `agents/openai.yaml` + `disable-model-invocation: true` in `SKILL.md`), so it adds **zero tokens** to normal conversations while remaining ready whenever you explicitly invoke it:
+  - Type **`$codex-canary`** (or *"$codex-canary report"*) for an offline 0-request audit
+  - Type **`$codex-canary verify`** for a 1-request audio capability proof
 
 ---
 

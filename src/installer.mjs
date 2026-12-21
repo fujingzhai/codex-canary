@@ -11,7 +11,7 @@ import {
   readJsonSafe,
   writeJsonAtomic,
 } from "./config.mjs";
-import { buildSkillMarkdown } from "./skill-template.mjs";
+import { buildOpenAiYaml, buildSkillMarkdown } from "./skill-template.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(__dirname, "..");
@@ -288,12 +288,16 @@ export function installCanary(options = {}) {
     summaryResult = ensureDetailedReasoningSummary(configTomlPath);
   }
 
-  // 5. Install built-in Codex Skill for zero-terminal Desktop App usage
+  // 5. Install explicit-only Codex Skill (zero context pollution on normal turns)
   let skillPath = null;
+  let skillPolicyPath = null;
   if (installSkill) {
-    skillPath = path.join(codexHome, "skills", "codex-canary", "SKILL.md");
-    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    const skillDir = path.join(codexHome, "skills", "codex-canary");
+    skillPath = path.join(skillDir, "SKILL.md");
+    skillPolicyPath = path.join(skillDir, "agents", "openai.yaml");
+    fs.mkdirSync(path.dirname(skillPolicyPath), { recursive: true });
     fs.writeFileSync(skillPath, buildSkillMarkdown(runnerCmd), "utf8");
+    fs.writeFileSync(skillPolicyPath, buildOpenAiYaml(), "utf8");
   }
 
   return {
@@ -305,6 +309,7 @@ export function installCanary(options = {}) {
     hooksResult,
     summaryResult,
     skillPath,
+    skillPolicyPath,
   };
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "codex-canary",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-extra-request passive sentinel that detects silent model downgrades in OpenAI Codex CLI & Desktop App.",
   "type": "module",
   "license": "MIT",

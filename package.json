@@ -1,0 +1,41 @@
+{
+  "name": "codex-canary",
+  "version": "0.1.0",
+  "description": "Zero-extra-request passive sentinel that detects silent model downgrades in OpenAI Codex CLI & Desktop App.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "codex-canary": "./bin/codex-canary.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "codex",
+    "openai",
+    "canary",
+    "audit",
+    "routing",
+    "downgrade",
+    "monitor",
+    "hooks"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fujingzhai/codex-canary.git"
+  },
+  "homepage": "https://github.com/fujingzhai/codex-canary#readme",
+  "bugs": {
+    "url": "https://github.com/fujingzhai/codex-canary/issues"
+  }
+}

@@ -3,6 +3,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { acknowledge, pendingThreads, readThread } from "../src/alerts.mjs";
+import { serveStatusline } from "../src/statusline.mjs";
 import { auditHistory, classifyWindow } from "../src/analyzer.mjs";
 import {
   getCodexHome,
@@ -94,10 +96,12 @@ Usage:
 
 Commands:
   report            Offline audit of recent local Codex sessions (default, 0 API requests)
-  status            Show latest cached sentinel status (written by hooks)
-  install           Register Codex PostToolUse + Stop hooks, built-in Skill, and optional detailed summary
+  status            Show current thread, --session <id>, --latest or --pending
+  ack               Acknowledge an alert in this thread or --session <id>
+  statusline        Serve the optional MCP status line over stdio
+  install           Register Codex lifecycle hooks, built-in Skill, and optional detailed summary
   uninstall         Remove codex-canary hooks, runtime, Skill, and cached state
-  verify            Manual 1-request audio capability + header proof (NEVER run automatically)
+  verify            Manual 1-request audio capability check (NEVER run automatically)
   hook              Internal hook handler invoked by Codex hooks.json (reads JSON from stdin)
 
 Options (report):
@@ -110,7 +114,8 @@ Options (report):
   --codex-home <p>  Override ~/.codex directory
 
 Options (install):
-  --no-summary-config   Do not modify model_reasoning_summary in ~/.codex/config.toml
+  --statusline          Opt into the CLI footer (keeps existing providers)
+  --no-summary-config   Leave model_reasoning_summary unchanged
   --no-skill            Do not install ~/.codex/skills/codex-canary/SKILL.md
   --no-desktop-notify   Disable OS desktop notifications
   --on-alert <cmd>      Custom shell command executed on DEGRADED alert (receives JSON on stdin)
@@ -179,7 +184,7 @@ function printReportText(report) {
   if (worst !== "OK") {
     console.log("");
     console.log(
-      'Next step: run `codex-canary verify` (1 lightweight audio probe request) for definitive protocol proof.'
+      'Next step: run `codex-canary verify` (1 lightweight audio probe request) for a separate capability check.'
     );
   }
 }
@@ -230,10 +235,11 @@ async function main() {
 
   if (command === "install") {
     const res = installCanary({
+      statusline: Boolean(flags.statusline),
       codexHome,
       enableDetailedSummary: !flags["no-summary-config"],
       installSkill: !flags["no-skill"],
-      desktopNotify: !flags["no-desktop-notify"],
+      desktopNotify: flags["no-desktop-notify"] ? false : undefined,
       onAlertCommand:
         typeof flags["on-alert"] === "string" ? flags["on-alert"] : undefined,
     });
@@ -249,6 +255,9 @@ async function main() {
     console.log(
       `  Hooks    : ${res.hooksResult.hooksJsonPath} (${res.hooksResult.events.join(", ")})`
     );
+    if (res.statuslineResult) {
+      console.log("  Status line: " + (res.statuslineResult.changed ? "registered" : res.statuslineResult.reason));
+    }
     if (res.skillPath) {
       console.log(
         `  Skill    : ${res.skillPath} (explicit-only via $codex-canary, zero context overhead)`
@@ -288,14 +297,39 @@ async function main() {
     console.log(`  Removed cached state : ${res.removedState}`);
     if (res.configBackups.length > 0) {
       console.log(
-        `  Note: config.toml was left intact. Backup(s) available: ${res.configBackups.join(", ")}`
+        `  Note: Config backup(s): ${res.configBackups.join(", ")}`
       );
     }
     return;
   }
 
-  if (command === "status") {
-    const state = readJsonSafe(getStatePath(codexHome), null);
+  if (command === "statusline") return serveStatusline(codexHome);
+
+  if (command === "status" || command === "ack") {
+    if (flags.session !== undefined && typeof flags.session !== "string") {
+      throw new Error("Provide the full session ID after --session.");
+    }
+    if (command === "status" && flags.pending) {
+      const list = pendingThreads(codexHome);
+      if (flags.json) console.log(JSON.stringify(list, null, 2));
+      else if (!list.length) console.log("No unacknowledged alerts.");
+      else for (const s of list) console.log(s.sessionId, s.pending.at, s.pending.status, "current=" + s.status);
+      return;
+    }
+    let id = flags.session || process.env.CODEX_THREAD_ID;
+    if (command === "ack") {
+      if (flags.latest || flags.pending) throw new Error("Use ack --session <id> to select one session.");
+      if (!id) {
+        const list = pendingThreads(codexHome);
+        if (list.length !== 1) throw new Error("Use status --pending, then ack --session <id>.");
+        id = list[0].sessionId;
+      }
+      const state = acknowledge(codexHome, id);
+      if (flags.json) console.log(JSON.stringify(state, null, 2));
+      else console.log("Acknowledged · " + id + " · current check: " + state.status);
+      return;
+    }
+    const state = id && !flags.latest ? readThread(codexHome, id) : readJsonSafe(getStatePath(codexHome));
     if (flags.json) {
       console.log(JSON.stringify(state || { status: "UNKNOWN" }, null, 2));
     } else if (!state) {
@@ -310,6 +344,12 @@ async function main() {
       console.log(
         `  steps=${m.count ?? 0} | R/O=${pct(m.ro)} | 0-reas=${pct(m.zeroReasRate)} | sum=${pct(m.summaryRate)} | lowRT=${m.lowRtSummaryCount ?? 0} | speed=${num(m.reasTpsMedian)} tok/s`
       );
+      console.log("  session: " + state.sessionId);
+      if (state.pending) {
+        console.log("  unacknowledged: " + state.pending.status + " at " + state.pending.at);
+        if (state.pending.reasons?.length) console.log("  at detection: " + state.pending.reasons.join("; "));
+        console.log("  ack: codex-canary ack --session " + state.sessionId);
+      }
       if (state.reasons?.length) {
         console.log(`  reasons: ${state.reasons.join("; ")}`);
       }
@@ -410,4 +450,7 @@ async function main() {
   process.exitCode = 1;
 }
 
-main();
+main().catch(error => {
+  console.error("codex-canary: " + error.message);
+  process.exitCode = 1;
+});

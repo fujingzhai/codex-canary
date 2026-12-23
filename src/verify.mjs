@@ -146,11 +146,11 @@ export function interpretAudioProbeResult({ status, headers, body, model }) {
     verdict = "GENUINE";
     summary =
       safetyBuffering === "true"
-        ? `Confirmed genuine ${model}: audio input accepted (HTTP 200) and x-codex-safety-buffering-enabled=true.`
+        ? `${model}: audio input accepted (HTTP 200) and x-codex-safety-buffering-enabled=true.`
         : `Audio input accepted (HTTP 200) for ${model} (safety-buffering header: ${safetyBuffering ?? "absent"}).`;
   } else if (audioUnsupported) {
     verdict = "DOWNGRADED";
-    summary = `Confirmed silent downgrade: requested ${model} (which natively supports audio), but backend rejected audio with HTTP 400 ("${errorMessage}") and x-codex-safety-buffering-enabled is ${safetyBuffering ?? "absent"}.`;
+    summary = `Possible fallback: requested ${model}, backend rejected audio with HTTP 400 ("${errorMessage}") and x-codex-safety-buffering-enabled is ${safetyBuffering ?? "absent"}.`;
   } else if (status === 401 || status === 403) {
     verdict = "AUTH_OR_BLOCKED";
     summary = `Request rejected with HTTP ${status} (${errorMessage || "auth expired or Cloudflare challenge"}).`;

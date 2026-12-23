@@ -1,75 +1,85 @@
 # codex-canary
 
-**面向 OpenAI Codex（CLI 与桌面端）的零额外请求、低延迟“静默降级”被动哨兵。**
+[English](./README.md) · [npm](https://www.npmjs.com/package/codex-canary)
 
-[English README](./README.md)
+在 Codex CLI 和桌面端检测疑似模型降级。日常检测只读取本地会话日志，**不额外请求模型**。需要 Node.js 18 或更新版本，无第三方运行依赖。
 
-近期社区已有多起实锤案例（如 [openai/codex#69123](https://github.com/openai/codex/issues/69123)）：订阅账号在 Codex 中请求旗舰模型 `gpt-6.3-astra`，接口回显仍是 `"model": "gpt-6.3-astra"`、周限额照常按旗舰扣除，但底层实际被静默路由到了廉价小模型 `gpt-5.6-luna`。
+## 安装或升级
 
-传统的指纹探测（如 Dubias）或音频探针每次核查都要主动发额外请求，无法常驻日常对话。**`codex-canary` 走的是完全不同的被动审计路线：**
-- **日常 0 额外请求、不改网络代理、不改变 TLS 指纹**：只增量读取 Codex 自己落盘的本地 `rollout-*.jsonl` 会话遥测；
-- **极低延迟预警**：挂在 Codex 原生 `PostToolUse` + `Stop` Hook 上，普通对话刚跑几步就能亮灯告警；
-- **桌面端友好**：提供复制即用的安装提示词 + 内置 Codex Skill + 原生 OS 桌面通知，不懂命令行也能装、能看、能查；
-- **按需一秒实锤**：平时绝不主动发探测请求；真报警时，可手动执行（或在聊天框里让 Codex 执行）一次 `verify`，用 1 次 0.2 秒静音 WAV 音频探针 + 响应头一锤定音。
-
----
-
-## Codex 桌面端用户（全程无需敲命令行）
-
-直接把下面这段提示词复制发给 Codex 桌面端即可完成安装：
-
-> 请运行 `npx -y codex-canary install` 安装静默降级哨兵，并告诉我改了哪些文件（它会在 `~/.codex/hooks.json` 注册 `PostToolUse` 和 `Stop` 钩子、安装默认非常驻不占上下文的 `$codex-canary` 技能，并先备份 `~/.codex/config.toml` 再把 `model_reasoning_summary` 设为 `"detailed"` 以开启单步加速检测；如果不想改 `config.toml` 就加上 `--no-summary-config`）。装完提醒我去 `/hooks` 点一次信任。
-
-在 Codex 桌面端弹窗或 `/hooks` 里点一次 **Trust（信任）** 后，以后完全不用再碰终端：
-- **自动告警（三重通道）**：一旦检出高置信降级，Codex 界面 Hook 提示 + 系统桌面弹窗通知（macOS / Linux / Windows）+ 对话内一次性提醒会同步触发。
-- **按需显式唤起（零上下文污染）**：内置 Skill 默认设为非常驻（同时写入 Codex 的 `allow_implicit_invocation: false` 与跨 Agent 的 `disable-model-invocation: true`），平时不进入模型上下文；需要时在聊天框里手动输入：
-  - **`$codex-canary`**（查看纯离线 `report`，0 请求）
-  - **`$codex-canary verify`**（发 1 次静音 WAV 音频探针实锤核验）
-
----
-
-## 命令行快速上手
-
-```bash
-# 纯离线扫描最近 7 天本地记录（0 请求、不改任何配置）
-npx -y codex-canary report
-
-# 永久安装被动哨兵（Hook + 内置 Skill + 自动备份并开启 detailed summary）
-npx -y codex-canary install
-
-# 安装但不改动 ~/.codex/config.toml（仅使用无 summary 通用检测器）
-npx -y codex-canary install --no-summary-config
-
-# 手动 1 请求协议级实锤核验（平时绝不自动触发）
-npx -y codex-canary verify
-
-# 完整卸载
-npx -y codex-canary uninstall
+```sh
+npx -y codex-canary@latest install
 ```
 
----
+也可以直接请 Codex 执行这条命令。安装后在 CLI 输入 `/hooks`，或到桌面端的「设置 → Hooks」审阅新钩子，然后开启新会话。从 0.1 升级时还需审阅新增的 SessionStart 和 Interrupt。
 
-## 被动审计原理（基于 77 场真实会话实证）
+程序默认安装到 `~/.codex/codex-canary/runtime`，支持自定义 `CODEX_HOME`。安装器在 `hooks.json` 注册四个钩子，安装仅在点名时使用的 `$codex-canary` 技能，并在备份后将 `config.toml` 顶层的 `model_reasoning_summary` 设为 `"detailed"`。重新安装保留已配置的通知方式。
 
-| 信号维度（`gpt-6.3-astra`） | 真 `gpt-6.3-astra`（62 场） | 降级 `gpt-5.6-luna`（15 场） | 作用 |
-|---|---|---|---|
-| **低推理 token 却吐 `summary`**（`0 < rt < 200` 且非空） | **`0 / 3,289` 步（0.0%）**（正常最低门槛 `rt = 228`） | **`108 / 780` 步**（最低 `rt = 7` 就吐） | **Tier 1 单步快抓**（开启 `detailed` summary 时生效，未开时不扣分） |
-| **推理占比 `R/O`** | 中位 `16.9%`（最高 `34.5%`） | 最低 `42.1%`，中位 `56.9%` | **Tier 2 全用户通用主判据** |
-| **0-推理步跳过占比** | 中位 `22.7%`（最低 `6.4%`） | 中位 `2.2%`（常为 `0%`） | **Tier 2 全用户通用主判据** |
-| **推理吐字速率（`tok/s`）** | 中位 `36.5 tok/s` | 集中在 `45.4～49.6 tok/s` | **物理速度侧信道 + 慢速旗舰误报否决**（`< 40.5 tok/s` 自动豁免真旗舰深度思考） |
+- `--no-summary-config` 保持原有摘要设置。
+- `--no-skill` 跳过技能安装。
+- `--no-desktop-notify` 关闭系统通知。
 
-- **开启 `model_reasoning_summary = "detailed"`**：77 场回测 **`0/62` 误报、`15/15` 全中**，最快第 1 步、中位第 5 步检出；
-- **默认未开 summary**：77 场回测同样 **`0/62` 误报、`15/15` 全中**，中位第 10 步检出；
-- **防毒化个人自基线**：按账号自动计算健康期历史基线，避免“降级后才装工具导致基线被污染”。
+## 如何查看和确认告警
 
----
+首次检测到异常或严重程度升级时，会话中会出现一条简短提醒。即使后续工具输出把它顶出屏幕，本轮结束时，CLI 仍会在最终回复下方提醒一次。支持 Hook 横幅的桌面端可在输入框附近显示警告。两次提醒使用相同文案，方便客户端合并。
 
-## 自定义告警与状态栏接入
+中断任务或恢复会话后第一次发消息时，程序会补发未确认告警。关闭桌面横幅只影响界面，确认告警请在对话里使用以下命令。
 
-配置文件位于 `~/.codex/codex-canary/config.json`：
-- **底部状态栏集成**：Hook 每次运行都会原子写入 `~/.codex/cache/codex-canary-state.json`，任意自定义状态栏只读该文件即可展示告警状态。
-- **自定义推送（微信 / 飞书 / Slack / ntfy 等）**：在配置里填写 `onAlertCommand`（或安装时传 `--on-alert "<命令>"`），告警时会自动通过 stdin 传入完整 JSON，并注入 `CODEX_CANARY_STATUS`、`CODEX_CANARY_ACCOUNT`、`CODEX_CANARY_MESSAGE` 环境变量。
+| 对话命令 | 用途 |
+|---|---|
+| `$codex-canary status` | 查看当前会话的检测依据和待确认告警 |
+| `$codex-canary ack` | 确认本次告警，保留检测结果。异常升级或恢复后再次异常时重新提醒 |
+| `$codex-canary verify` | 手动发送一次音频能力探针 |
 
-## License
+在终端中可以执行以下命令。完全离线使用时，换用安装好的 `node ~/.codex/codex-canary/runtime/bin/codex-canary.mjs` 代替 `npx -y codex-canary@latest`。
 
-MIT
+```sh
+npx -y codex-canary@latest status
+npx -y codex-canary@latest status --pending
+npx -y codex-canary@latest status --session <会话ID> --json
+npx -y codex-canary@latest ack --session <会话ID>
+npx -y codex-canary@latest report --days 7
+npx -y codex-canary@latest report --session <会话日志路径>
+npx -y codex-canary@latest verify
+npx -y codex-canary@latest uninstall
+```
+
+在 Codex 内，`status` 默认读取 `CODEX_THREAD_ID` 指定的会话。外部终端默认显示全局最近一次检测，亦可用 `--latest` 指定。没有会话 ID 时，只有一条待确认记录才会自动选中，存在多条时先用 `status --pending` 查看。卸载移除程序、技能、钩子、托管的底栏配置及状态文件，保留摘要偏好和备份。
+
+## 可选的 CLI 常驻底栏
+
+```sh
+npx -y codex-canary@latest install --statusline
+```
+
+在支持 MCP 状态栏的 CLI 中，待确认告警会保留在输入框下方，重开会话也能立即显示。已在 Codex CLI 0.180.0 实测。独立底栏会替换内置底栏，检测到现有自定义提供方或复杂配置时会跳过注册。
+
+使用 [rex-agent-dash](https://github.com/fujingzhai/youxia-rex-plugins/tree/main/rex-agent-dash) 0.13.0 及以上版本的用户，直接保留原底栏即可。即使右侧大纲已打开，告警也会保留。
+
+## 检测原理
+
+工具源于 [openai/codex#69123](https://github.com/openai/codex/issues/69123) 等社区报告。对请求 `gpt-6.3-astra` 的会话，检查其行为是否符合疑似转到 `gpt-5.6-luna` 时的特征。
+
+| 历史样本指标 | 正常组 | 疑似降级组 |
+|---|---:|---:|
+| 单个推理项仅用 1 至 199 个推理 token 就生成摘要 | 0 / 3,289 步 | 108 / 780 步 |
+| 推理占输出比例中位数 | 16.9% | 56.9% |
+| 零推理步骤占比中位数 | 22.7% | 2.2% |
+| 推理速度 | 中位数 36.5 tokens/s | 集中在 45.4 至 49.6 tokens/s |
+
+原始 77 场历史样本回测中，正常组 62 场均未报警，疑似降级组 15 场全部检出。开启详细摘要时中位检出时间为第 5 步，关闭时为第 10 步。模型行为或日志格式变化会影响这些经验指标。
+
+短推理摘要可以单步触发，其余规则至少综合 5 步，并参考同账号的历史基线。实时检测默认看最近 20 个有效步骤，短会话可参考同一已知账号过去 24 小时的记录。离线会话报告保留完整日志的检测结果。恢复正常后，历史待确认告警仍会保留。
+
+`verify` 通过本机 Codex 登录向 Codex 接口发送一段 0.2 秒的静音 WAV。兼容旧版的 `GENUINE` 表示该请求接受了音频，`DOWNGRADED` 表示接口以 HTTP 400 明确拒绝音频输入。响应头也会记录。探针只能验证这次新请求的能力，行为特征和音频结果都无法单独确定之前每条回复所用的底层模型。
+
+## 自定义集成
+
+配置文件位于 `~/.codex/codex-canary/config.json`，默认选项见 [config.mjs](./src/config.mjs)。
+
+- 每个会话独立写入 `$CODEX_HOME/codex-canary/state/threads/thread-<id>.json`。底栏读取当前会话的 `pending`，其中保留触发时间、轮次、严重程度和依据。`status` 是最新检测结果。兼容旧版的 `cache/codex-canary-state.json` 只反映所有会话中最近更新的一条。
+- `desktopNotify` 控制系统提醒，macOS 使用 AppleScript，Linux 使用 `notify-send`，Windows 使用 PowerShell。实际显示受系统通知权限影响。
+- `onAlertCommand` 或安装参数 `--on-alert "<命令>"` 可接入自己的通知程序。命令通过标准输入接收 JSON，并可读取环境变量 `CODEX_CANARY_STATUS`、`CODEX_CANARY_ACCOUNT` 和 `CODEX_CANARY_MESSAGE`。请只配置可信命令。
+- 系统通知与自定义推送由短时子进程发送，仅在高度疑似降级时触发，默认每账号冷却 180 分钟。会话内提醒独立去重。
+- 单次检测的退出码 0 表示正常、样本不足或音频被接受，1 表示可疑、无法判断或出错，2 表示触发降级告警或明确拒绝音频输入。
+
+[MIT 许可](./LICENSE)

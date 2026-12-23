@@ -11,12 +11,13 @@ import {
   readJsonSafe,
   writeJsonAtomic,
 } from "./config.mjs";
+import { configureStatusline, removeStatusline } from "./statusline-config.mjs";
 import { buildOpenAiYaml, buildSkillMarkdown } from "./skill-template.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(__dirname, "..");
 
-const HOOK_MARKER = "codex-canary";
+const HOOK_EVENTS = ["PostToolUse", "Stop", "SessionStart", "Interrupt"];
 
 function quoteArg(arg) {
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
@@ -136,7 +137,7 @@ export function ensureDetailedReasoningSummary(configTomlPath) {
 
   const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
   const backupPath = `${configTomlPath}.bak-codex-canary-${stamp}`;
-  fs.writeFileSync(backupPath, original, "utf8");
+  fs.writeFileSync(backupPath, original, { mode: 0o600 });
 
   const updated = lines.join(eol);
   fs.writeFileSync(configTomlPath, updated, "utf8");
@@ -152,23 +153,23 @@ function isCanaryHookEntry(handler) {
     typeof handler === "object" &&
     handler.type === "command" &&
     typeof handler.command === "string" &&
-    handler.command.includes(HOOK_MARKER)
+    /(?:^|[\\/])codex-canary\.mjs["']?\s+hook\s*$/.test(handler.command)
   );
 }
 
 /**
- * Idempotently register PostToolUse and Stop hooks in <codexHome>/hooks.json
+ * Idempotently register Canary hooks in <codexHome>/hooks.json
  * without disturbing any other user hooks.
  */
-export function registerHooks(hooksJsonPath, hookCommand, events = ["PostToolUse", "Stop"]) {
+export function registerHooks(hooksJsonPath, hookCommand, events = HOOK_EVENTS) {
   let doc = readJsonSafe(hooksJsonPath, null);
   let backupPath = null;
 
-  if (doc && fs.existsSync(hooksJsonPath)) {
-    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-    backupPath = `${hooksJsonPath}.bak-codex-canary-${stamp}`;
-    fs.copyFileSync(hooksJsonPath, backupPath);
+  if (fs.existsSync(hooksJsonPath) && (!doc || typeof doc !== "object" || Array.isArray(doc)
+      || (doc.hooks != null && (typeof doc.hooks !== "object" || Array.isArray(doc.hooks))))) {
+    throw new Error("Cannot modify invalid hooks.json: " + hooksJsonPath);
   }
+  const original = JSON.stringify(doc);
   if (!doc || typeof doc !== "object") {
     doc = { hooks: {} };
   }
@@ -176,14 +177,12 @@ export function registerHooks(hooksJsonPath, hookCommand, events = ["PostToolUse
     doc.hooks = {};
   }
 
-  const hookSpec = {
-    type: "command",
-    command: hookCommand,
-    timeout: 5,
-  };
-
   for (const eventName of events) {
-    const list = Array.isArray(doc.hooks[eventName]) ? doc.hooks[eventName] : [];
+    const hookSpec = { type: "command", command: hookCommand, timeout: eventName === "Interrupt" ? 2 : 5 };
+    if (doc.hooks[eventName] != null && !Array.isArray(doc.hooks[eventName])) {
+      throw new Error("Invalid hook group: " + eventName);
+    }
+    const list = doc.hooks[eventName] || [];
     let updatedExisting = false;
 
     for (const group of list) {
@@ -202,7 +201,13 @@ export function registerHooks(hooksJsonPath, hookCommand, events = ["PostToolUse
     doc.hooks[eventName] = list;
   }
 
-  writeJsonAtomic(hooksJsonPath, doc);
+  if (JSON.stringify(doc) !== original) {
+    if (fs.existsSync(hooksJsonPath)) {
+      backupPath = hooksJsonPath + ".bak-codex-canary-" + Date.now();
+      fs.copyFileSync(hooksJsonPath, backupPath);
+    }
+    writeJsonAtomic(hooksJsonPath, doc);
+  }
   return { hooksJsonPath, backupPath, events, hookCommand };
 }
 
@@ -218,7 +223,7 @@ export function unregisterHooks(hooksJsonPath) {
   let removedCount = 0;
   for (const eventName of Object.keys(doc.hooks)) {
     const list = doc.hooks[eventName];
-    if (!Array.isArray(list)) continue;
+    if (!Array.isArray(list) || !list.some(group => group?.hooks?.some?.(isCanaryHookEntry))) continue;
 
     const newList = [];
     for (const group of list) {
@@ -233,7 +238,7 @@ export function unregisterHooks(hooksJsonPath) {
         }
         return true;
       });
-      if (kept.length > 0) {
+      if (kept.length > 0 || group.hooks.length === 0) {
         newList.push({ ...group, hooks: kept });
       }
     }
@@ -274,12 +279,9 @@ export function installCanary(options = {}) {
   };
   writeJsonAtomic(cfgPath, mergedCfg);
 
-  // 3. Register PostToolUse + Stop hooks in ~/.codex/hooks.json
+  // 3. Register hooks in ~/.codex/hooks.json
   const hooksJsonPath = path.join(codexHome, "hooks.json");
-  const hooksResult = registerHooks(hooksJsonPath, hookCommand, [
-    "PostToolUse",
-    "Stop",
-  ]);
+  const hooksResult = registerHooks(hooksJsonPath, hookCommand);
 
   // 4. Optionally enable model_reasoning_summary = "detailed" in config.toml
   const configTomlPath = path.join(codexHome, "config.toml");
@@ -287,6 +289,9 @@ export function installCanary(options = {}) {
   if (enableDetailedSummary) {
     summaryResult = ensureDetailedReasoningSummary(configTomlPath);
   }
+
+  const statuslineResult = options.statusline
+    ? configureStatusline(configTomlPath, codexHome, entryPath) : null;
 
   // 5. Install explicit-only Codex Skill (zero context pollution on normal turns)
   let skillPath = null;
@@ -308,6 +313,7 @@ export function installCanary(options = {}) {
     configPath: cfgPath,
     hooksResult,
     summaryResult,
+    statuslineResult,
     skillPath,
     skillPolicyPath,
   };
@@ -321,6 +327,7 @@ export function uninstallCanary(options = {}) {
   const statePath = getStatePath(codexHome);
 
   const hooksRemoved = unregisterHooks(hooksJsonPath);
+  const statuslineResult = removeStatusline(path.join(codexHome, "config.toml"));
 
   let removedRuntime = false;
   if (fs.existsSync(canaryDir)) {
@@ -356,6 +363,7 @@ export function uninstallCanary(options = {}) {
   return {
     codexHome,
     hooksRemoved: hooksRemoved.removedCount,
+    statuslineResult,
     removedRuntime,
     removedSkill,
     removedState,

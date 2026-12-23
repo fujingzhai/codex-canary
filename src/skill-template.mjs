@@ -19,18 +19,20 @@ Run the installed local runtime directly (no internet needed for offline audits)
   \`\`\`
   Add \`--days 14\` for a longer window or \`--json\` for structured output.
 
-- **Current cached status**:
+- **Current thread status**:
   \`\`\`bash
   ${runnerCommand} status
   \`\`\`
 
-- **Definitive 1-request protocol verification (ONLY run when the user explicitly asks to verify/confirm, or after a passive alert)**:
+- **Pending alerts across threads**: \`${runnerCommand} status --pending\`
+- **Acknowledge** only on explicit request: \`${runnerCommand} ack\`. To target a specific thread use \`ack --session <id>\`. Acknowledgement silences the current incident and leaves its detection result intact.
+- **Manual 1-request audio check (ONLY when explicitly requested by the user)**:
   \`\`\`bash
   ${runnerCommand} verify
   \`\`\`
   Sends a single 0.2s silent WAV \`input_audio\` request to \`/backend-api/codex/responses\` and checks HTTP status + \`x-codex-safety-buffering-enabled\`.
-  - \`HTTP 200\` + \`x-codex-safety-buffering-enabled: true\` -> confirmed genuine \`gpt-6.3-astra\`.
-  - \`HTTP 400: Audio input is not supported by this model\` + missing header -> confirmed silent downgrade.
+  - \`HTTP 200\` + \`x-codex-safety-buffering-enabled: true\` -> audio accepted.
+  - \`HTTP 400: Audio input is not supported by this model\` + missing header -> possible fallback. The probe describes a new request only.
 
 - **Uninstall**:
   \`\`\`bash

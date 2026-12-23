@@ -358,7 +358,7 @@ function loadOrComputeAccountBaseline(codexHome, accountId, currentRolloutPath, 
     const peek = peekSessionMeta(entry.path);
     if (accountId && peek?.accountId && peek.accountId !== accountId) continue;
     const parsed = parseRolloutFile(entry.path, { targetModels: config.targetModels });
-    if (parsed && parsed.steps.length >= 5) {
+    if (parsed?.meta.accountId === accountId && parsed.steps.length >= 5) {
       parsedList.push(parsed);
       if (parsedList.length >= 60) break;
     }
@@ -400,7 +400,7 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
   const windowCutoffMs = nowMs - (config.windowHours || 24) * 3600 * 1000;
   const windowStepsLimit = config.windowSteps || 20;
 
-  const baseline = loadOrComputeAccountBaseline(
+  const baseline = accountId && loadOrComputeAccountBaseline(
     codexHome,
     accountId,
     currentRolloutPath,
@@ -408,7 +408,9 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
     nowMs
   );
 
-  const sessionEval = classifyWindow(current.steps, {
+  // A historical Tier 1 hit must not keep a recovered thread red forever.
+  // Offline single-session reports still cover the complete log.
+  const sessionEval = classifyWindow(current.steps.slice(-windowStepsLimit), {
     baseline,
     lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
   });
@@ -425,7 +427,7 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
   let windowEval = sessionEval;
 
   if (
-    sessionEval.status !== "DEGRADED" &&
+    accountId && sessionEval.status !== "DEGRADED" &&
     !currentClearlyRecovered &&
     current.steps.length < windowStepsLimit
   ) {
@@ -440,7 +442,7 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
       const peek = peekSessionMeta(entry.path);
       if (accountId && peek?.accountId && peek.accountId !== accountId) continue;
       const parsed = parseRolloutFile(entry.path, { targetModels: config.targetModels });
-      if (parsed && parsed.steps.length > 0) {
+      if (parsed?.meta.accountId === accountId && parsed.steps.length > 0) {
         recentSameAccount.push(parsed);
         if (recentSameAccount.length >= 10) break;
       }

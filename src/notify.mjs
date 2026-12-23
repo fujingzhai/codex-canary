@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
 
 /**
  * Send a best-effort cross-platform OS desktop notification (macOS / Linux / Windows).
@@ -11,7 +12,7 @@ export function sendDesktopNotification(title, body) {
   try {
     if (process.platform === "darwin") {
       // Pass title & body via argv so AppleScript cannot be injected
-      spawnSync(
+      const res = spawnSync(
         "osascript",
         [
           "-e",
@@ -25,7 +26,7 @@ export function sendDesktopNotification(title, body) {
         ],
         { timeout: 2500, stdio: "ignore" }
       );
-      return true;
+      return res.status === 0;
     }
 
     if (process.platform === "linux") {
@@ -49,7 +50,7 @@ $n.ShowBalloonTip(6000)
 Start-Sleep -Milliseconds 1500
 $n.Dispose()
 `;
-      spawnSync(
+      const res = spawnSync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
         {
@@ -62,7 +63,7 @@ $n.Dispose()
           },
         }
       );
-      return true;
+      return res.status === 0;
     }
   } catch {
     // Best effort only
@@ -95,4 +96,20 @@ export function runCustomAlertCommand(commandStr, payload) {
   } catch {
     return false;
   }
+}
+
+// Slow system notifiers and custom commands must not hold the hook's stdout
+// open. Only this short-lived worker gets the configured command over stdin.
+export function queueNotifications(config, payload) {
+  const worker = fileURLToPath(new URL("./notify-worker.mjs", import.meta.url));
+  const child = spawn(process.execPath, [worker], {
+    detached: true, windowsHide: true, stdio: ["pipe", "ignore", "ignore"],
+  });
+  child.on("error", () => {});
+  if (!child.stdin) return;
+  child.stdin.on("error", () => {});
+  child.stdin.end(JSON.stringify({
+    desktop: config.desktopNotify, command: config.onAlertCommand, payload,
+  }));
+  child.unref();
 }

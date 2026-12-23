@@ -280,12 +280,12 @@ test("registerHooks and unregisterHooks are idempotent and preserve existing hoo
   registerHooks(hooksPath, "/usr/bin/node /tmp/codex-canary/bin/codex-canary.mjs hook");
 
   const afterInstall = readJsonSafe(hooksPath);
-  assert.equal(afterInstall.hooks.SessionStart.length, 1);
+  assert.equal(afterInstall.hooks.SessionStart.length, 2);
   assert.equal(afterInstall.hooks.PostToolUse.length, 2);
   assert.equal(afterInstall.hooks.Stop.length, 1);
 
   const removed = unregisterHooks(hooksPath);
-  assert.equal(removed.removedCount, 2);
+  assert.equal(removed.removedCount, 4);
   const afterUninstall = readJsonSafe(hooksPath);
   assert.equal(afterUninstall.hooks.PostToolUse.length, 1);
   assert.equal(afterUninstall.hooks.PostToolUse[0].hooks[0].command, "python3 quota_guard.py");
@@ -416,7 +416,7 @@ test("installCanary and uninstallCanary full roundtrip in isolated CODEX_HOME", 
   assert.ok(fs.readFileSync(path.join(codexHome, "config.toml"), "utf8").includes('model_reasoning_summary = "detailed"'));
 
   const uninstalled = uninstallCanary({ codexHome });
-  assert.equal(uninstalled.hooksRemoved, 2);
+  assert.equal(uninstalled.hooksRemoved, 4);
   assert.equal(uninstalled.removedRuntime, true);
   assert.equal(uninstalled.removedSkill, true);
 

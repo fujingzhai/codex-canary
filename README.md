@@ -14,16 +14,30 @@ You can also ask Codex to run this command for you. **Review the new hooks** in 
 
 The installer copies a standalone runtime to `$CODEX_HOME/codex-canary/runtime`, registers four handlers in `hooks.json` and installs an explicit-only `$codex-canary` skill. The default home is `~/.codex`. It backs up the configuration before changing the top-level `model_reasoning_summary` to `"detailed"`. Add `--no-summary-config` to keep your summary setting, `--no-skill` to skip the skill or `--no-desktop-notify` to disable system alerts. Running install again updates the copied runtime and keeps existing notification preferences.
 
-## What you will see
+## Optional automatic verification
 
-| Event | Behavior |
+```sh
+npx -y codex-canary@latest install --auto-verify
+```
+
+New installs are offline by default. Upgrades keep the current choice. Use `install --no-auto-verify` to switch back. Automatic checks require a matching ChatGPT account in `$CODEX_HOME/auth.json` and watch `gpt-6.3-astra`. They consume account quota.
+
+On local suspicion Canary launches a short-lived worker. It sends a 0.2-second silent WAV and “Reply with OK only.” to the Codex Responses endpoint. It uses no transcript, project files, tools or session instructions. In two sample checks the service reported 28 input and 5 output tokens each. Usage varies and is recorded when available.
+
+| Evidence | Behavior with automatic verification |
 |---|---|
-| First anomaly or escalation | A short in-app warning. A suspected fallback can also prompt the assistant to tell you. |
-| End of the turn | A separate reminder below the CLI answer, even if the first warning scrolled away. Desktop builds with hook banners can show the warning near the composer. |
-| Interrupt or resume | A pending alert can be replayed on interruption or at the first prompt after resuming. |
-| Acknowledgement | Silences the incident without changing the measured status. A more severe signal or a new incident after recovery can alert again. |
+| Local anomaly | `CHECKING`. No warning or external notification yet. |
+| HTTP 200 with a completed response | `OK`. Clear the incident and cache acceptance for 15 minutes. Stronger evidence can trigger a fresh check. |
+| HTTP 400 explicitly rejecting audio input | `DEGRADED`. Warn about the observed capability loss and possible fallback. |
+| Auth error, throttling, network failure, incomplete stream or missing prerequisites | `INCONCLUSIVE`. No new alert. Inspect `status --json` for details. |
 
-Canary sends the same warning text at detection and turn end so desktop clients can merge it. Closing a client banner does not acknowledge the stored alert. System notifications and the optional external command have a separate three-hour cooldown per account. The assistant does not have to generate an extra answer.
+Concurrent independent suspicions on one account share an in-flight request. Each thread must supply its own evidence. The default cap is 12 automatic attempts per account in a rolling 24 hours, reserving the final two for strong signals. A failed check can retry on continued suspicion after a minute. Manual checks are separate. There is no periodic polling.
+
+## Dismissal and recovery
+
+An incident appears once in the conversation, with a matching reminder at the end of that same turn if it first appeared mid-turn. A background result can update the footer and send external notifications immediately. In-chat warnings require another hook if the turn has already ended. Resuming can surface an unseen alert.
+
+On desktop, use **Dismiss hook warning** on builds with the native banner. This closes the banner locally. Canary does not reissue it on later turns for the same event. To clear the stored alert too, use `$codex-canary ack` in that conversation. Acknowledging silences that incident. Recovery clears the active warning and keeps the last incident in `lastAlert`. A new event after recovery can alert immediately. Upgrading with automatic verification archives old unverified alerts.
 
 **In Codex**, type `$codex-canary status` for details, `$codex-canary ack` to acknowledge this conversation or `$codex-canary verify` for one optional online check.
 
@@ -56,25 +70,19 @@ Already using [rex-agent-dash](https://github.com/fujingzhai/youxia-rex-plugins/
 
 Community reports such as [openai/codex#69123](https://github.com/openai/codex/issues/69123) motivated this tool. Canary compares `gpt-6.3-astra` telemetry with patterns associated with possible `gpt-5.6-luna` routing.
 
-| Signal | Historical normal group | Historical suspected fallback group |
-|---|---:|---:|
-| Single reasoning item, summary with 1–199 reasoning tokens | 0 / 3,289 steps | 108 / 780 steps |
-| Median reasoning share of output | 16.9% | 56.9% |
-| Median share of steps with no reasoning tokens | 22.7% | 2.2% |
-| Reasoning speed | 36.5 tokens/s median | 45.4–49.6 tokens/s |
+Each live check uses one thread and one model segment. Canary deduplicates response IDs and repeated usage snapshots and discards implausible timing samples. It checks the last 20 responses against up to 60, with a separate five-step check for short changes. A summary with 1–199 reasoning tokens in one reasoning item remains a strong single-step signal. Reasoning share alone can request verification but never raises a warning by itself.
 
-The original 77-session evaluation found 15 of 15 flagged sessions and zero alerts in 62 normal sessions. Median detection took 5 steps with detailed summaries and 10 without. These historical sample results can change as model behavior and logging evolve.
+In offline mode a strong local match produces a **possible fallback** warning. Weak signals are available in reports. The account row describes the most recently active session. Historical session rows describe full sessions, so they may differ from the live window. Reports never launch probes.
 
-A short summary can trigger an immediate alert. Other checks combine signals across at least five steps and use a per-account baseline when available. Live checks use up to the latest 20 eligible steps. Short conversations can draw on recent activity from the same known account. Offline reports retain full-session evidence. An earlier unacknowledged alert survives recovery, so `pending` and current `status` may differ.
-
-`verify` explicitly sends one 0.2-second silent WAV to the Codex Responses endpoint using your local Codex login. The legacy verdicts `GENUINE` (HTTP 200) and `DOWNGRADED` (HTTP 400 with an explicit unsupported-audio error) describe that new request. The check records response headers. Neither the audio result nor a behavioral match independently establishes which model answered a previous turn.
+`verify` sends one manual audio check. The compatibility names `GENUINE` and `DOWNGRADED` describe audio acceptance and explicit rejection on that new request. A probe cannot identify the weights behind an earlier answer. Changes in model capabilities, missing telemetry and very short sessions can limit detection. Keep detailed summaries enabled for the strongest coverage.
 
 ## Integrations
 
-Edit `~/.codex/codex-canary/config.json` to configure `desktopNotify`, `injectContextOnDegraded`, `onAlertCommand`, `cooldownMinutes`, `windowSteps`, `windowHours`, `baselineDays` and `lowRtSummaryMaxTokens`. Defaults live in [config.mjs](./src/config.mjs).
+Edit `~/.codex/codex-canary/config.json` to configure `autoVerify`, `probeIntervalMinutes`, `maxProbesPerDay`, `desktopNotify`, `injectContextOnDegraded`, `onAlertCommand`, `cooldownMinutes`, `windowSteps`, `windowHours`, `baselineDays` and `lowRtSummaryMaxTokens`. Defaults live in [config.mjs](./src/config.mjs).
 
+- `cooldownMinutes` now controls optional repeat reminders for the **same unresolved incident**. New installs default to 0 (one successful delivery per channel). Positive values are preserved on upgrade. Separate threads and new incidents can alert independently. Only successful channel exits start the cooldown. A failed channel retries after 15 seconds, then on a later hook after a minute, up to three attempts. Use the JSON `incidentId` for downstream deduplication.
 - Read `$CODEX_HOME/codex-canary/state/threads/thread-<id>.json` for one session. Fields include `sessionId`, `accountId`, `checkedAt`, `status`, `metrics`, `reasons`, `pending` and `acknowledgedAt`. A pending record includes the original time, turn, severity and evidence. The compatibility file `cache/codex-canary-state.json` only reflects the last check across all threads.
-- `onAlertCommand` or `install --on-alert "<command>"` runs a trusted local command on suspected fallback. It receives JSON on stdin and `CODEX_CANARY_STATUS`, `CODEX_CANARY_ACCOUNT`, `CODEX_CANARY_MESSAGE` in its environment. A separate short-lived process handles external notifications. macOS uses AppleScript, Linux uses `notify-send` and Windows uses PowerShell. Delivery depends on the OS and notification permissions.
+- `onAlertCommand` or `install --on-alert "<command>"` runs a trusted local command on suspected fallback. It has a 30-second timeout and receives JSON on stdin and `CODEX_CANARY_STATUS`, `CODEX_CANARY_ACCOUNT`, `CODEX_CANARY_MESSAGE` in its environment. A separate short-lived process handles external notifications. macOS uses AppleScript, Linux uses `notify-send` and Windows uses PowerShell. Delivery depends on the OS and notification permissions.
 - Exit codes for single checks are 0 for OK, insufficient evidence or accepted audio, 1 for suspicion, uncertainty or errors, and 2 for a fallback alert or unsupported audio.
 
 MIT · [License](./LICENSE)

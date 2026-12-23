@@ -7,7 +7,7 @@ description: Audit whether OpenAI Codex is silently routing flagship models (e.g
 
 # codex-canary
 
-Passive, zero-extra-request sentinel for silent model downgrades in OpenAI Codex CLI & Desktop App.
+Local audit with optional background audio verification. Check the active thread first.
 
 ## Commands
 
@@ -31,8 +31,8 @@ Run the installed local runtime directly (no internet needed for offline audits)
   ${runnerCommand} verify
   \`\`\`
   Sends a single 0.2s silent WAV \`input_audio\` request to \`/backend-api/codex/responses\` and checks HTTP status + \`x-codex-safety-buffering-enabled\`.
-  - \`HTTP 200\` + \`x-codex-safety-buffering-enabled: true\` -> audio accepted.
-  - \`HTTP 400: Audio input is not supported by this model\` + missing header -> possible fallback. The probe describes a new request only.
+  - A completed HTTP 200 response means audio was accepted.
+  - \`HTTP 400: Audio input is not supported by this model\` -> possible fallback. The probe describes a new request only.
 
 - **Uninstall**:
   \`\`\`bash
@@ -41,8 +41,9 @@ Run the installed local runtime directly (no internet needed for offline audits)
 
 ## Guidelines
 
-1. Never run \`verify\` automatically on a schedule or without user intent; always start with offline \`report\` unless the user explicitly asked for active verification.
-2. Present the metrics clearly (reasoning-to-output ratio \`R/O\`, 0-reasoning skip rate, reasoning tok/s, and any low-token reasoning summary triggers) alongside the verdict.
+1. Use \`status --json\` to distinguish local signals, background verification and active alerts. Run a manual probe only on explicit request.
+2. On request, enable background audio checks with \`${runnerCommand} install --auto-verify\` or disable with \`--no-auto-verify\`. Dismiss the desktop banner locally or use ack to close the stored incident.
+3. Present the metrics clearly (reasoning-to-output ratio \`R/O\`, 0-reasoning skip rate, reasoning tok/s, and any low-token reasoning summary triggers) alongside the verdict.
 `;
 }
 

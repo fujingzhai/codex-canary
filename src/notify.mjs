@@ -83,7 +83,7 @@ export function runCustomAlertCommand(commandStr, payload) {
     const res = spawnSync(commandStr, {
       shell: true,
       input: JSON.stringify(payload, null, 2) + "\n",
-      timeout: 4500,
+      timeout: 30000,
       stdio: ["pipe", "ignore", "ignore"],
       env: {
         ...process.env,
@@ -100,7 +100,7 @@ export function runCustomAlertCommand(commandStr, payload) {
 
 // Slow system notifiers and custom commands must not hold the hook's stdout
 // open. Only this short-lived worker gets the configured command over stdin.
-export function queueNotifications(config, payload) {
+export function queueWork(job) {
   const worker = fileURLToPath(new URL("./notify-worker.mjs", import.meta.url));
   const child = spawn(process.execPath, [worker], {
     detached: true, windowsHide: true, stdio: ["pipe", "ignore", "ignore"],
@@ -108,8 +108,6 @@ export function queueNotifications(config, payload) {
   child.on("error", () => {});
   if (!child.stdin) return;
   child.stdin.on("error", () => {});
-  child.stdin.end(JSON.stringify({
-    desktop: config.desktopNotify, command: config.onAlertCommand, payload,
-  }));
+  child.stdin.end(JSON.stringify(job));
   child.unref();
 }

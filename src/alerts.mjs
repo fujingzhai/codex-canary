@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  getAlertLogPath, getCanaryDir, getStatePath, readJsonSafe, writeJsonAtomic,
+  getCanaryDir, getStatePath, readJsonSafe, writeJsonAtomic,
 } from "./config.mjs";
 
-const level = (status) => ({ DEGRADED: 2, SUSPECT: 1 }[status] || 0);
+
 const stateDir = (home) => path.join(getCanaryDir(home), "state");
 const threadsDir = (home) => path.join(stateDir(home), "threads");
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -56,99 +56,284 @@ function transaction(home, action) {
   finally { fs.rmdirSync(lock); }
 }
 
+const iso = ms => new Date(ms).toISOString();
+const probedModel = "gpt-6.3-astra";
+const minute = 60_000;
+const accountPath = (home, acct) =>
+  path.join(stateDir(home), "accounts", hash(acct + "/" + probedModel) + ".json");
+
+function save(home, doc, latest = false) {
+  writeJsonAtomic(threadPath(home, doc.sessionId), doc);
+  if (latest || readJsonSafe(getStatePath(home))?.sessionId === doc.sessionId) {
+    writeJsonAtomic(getStatePath(home), doc);
+  }
+}
+
+function clearAlert(doc, now, resolution) {
+  if (doc.pending) {
+    doc.lastAlert = { ...doc.pending, resolution, closedAt: iso(now) };
+    doc.pending = null;
+  }
+  doc.delivery = {};
+}
+
 export function acknowledge(home, id, now = Date.now()) {
   return transaction(home, () => {
-    const state = readThread(home, id);
-    if (!state) throw new Error("No Canary record for session " + id);
-    if (!state.pending) return state;
-    state.acknowledgedAt = new Date(now).toISOString();
-    state.acknowledgedLevel = level(state.status);
-    state.pending = null;
-    writeJsonAtomic(threadPath(home, id), state);
-    if (readJsonSafe(getStatePath(home))?.sessionId === id) {
-      writeJsonAtomic(getStatePath(home), state);
+    const doc = readThread(home, id);
+    if (!doc) throw new Error("No Canary record for session " + id);
+    if (!doc.pending) return doc;
+    clearAlert(doc, now, "acknowledged");
+    doc.acknowledgedAt = iso(now);
+    save(home, doc);
+    return doc;
+  });
+}
+
+// A pending 0.2 alert may be account evidence belonging to a different thread.
+export function migrateAlerts(home, autoVerify) {
+  return transaction(home, () => {
+    for (const doc of pendingThreads(home)) {
+      if (doc.version >= 3 && (!autoVerify || doc.pending.verified)) continue;
+      if (autoVerify || doc.scope === "account_window" || doc.pending.scope === "account_window" ||
+          doc.status === "OK" || doc.pending.status === "SUSPECT") {
+        clearAlert(doc, Date.now(), "archived on upgrade");
+        doc.status = "INSUFFICIENT";
+        save(home, doc);
+      }
     }
-    return state;
   });
 }
 
 export function warningText(pending) {
-  const label = pending.status === "DEGRADED"
-    ? "Possible Astra → Luna fallback"
-    : "Unusual Astra routing signals";
-  return "[codex-canary] " + label + " · $codex-canary ack";
+  return "[codex-canary] " + (pending.verified
+    ? "Audio input rejected · possible Astra fallback"
+    : "Possible fallback · local signals only") + " · $codex-canary ack";
 }
 
-// Detect and notify on different clocks. Notification cooldowns are per account;
-// the in-app reminder belongs to a particular conversation and turn.
+function openAlert(doc, now, verified) {
+  const evidence = verified && doc.probeEvidence || doc;
+  if (doc.acknowledgedAt || doc.pending) return;
+  doc.status = "DEGRADED";
+  doc.pending = {
+    id: randomUUID(), status: doc.status, at: iso(now), turnId: evidence.turnId,
+    tier: evidence.tier, scope: "session", verified, metrics: evidence.metrics,
+    reasons: verified ? ["Probe rejected audio input (HTTP 400)", ...evidence.reasons] : evidence.reasons,
+  };
+  doc.delivery = {};
+}
+
+// Only independent detections may join a running probe. A previous rejection is
+// never copied to another conversation. A successful check can silence weak noise.
+function planProbe(home, doc, config, now) {
+  const { accountId, model, sessionId } = doc;
+  if (!accountId || model !== probedModel) {
+    doc.probeState = "unsupported account or model";
+    return null;
+  }
+  const file = accountPath(home, accountId);
+  const ledger = readJsonSafe(file, {});
+  const recent = (ledger.requests || []).filter(r => r.at > now - 1440 * minute);
+  const busy = ledger.job && ledger.job.until > now;
+  const strength = doc.tier === "tier1_low_rt_summary" ? 3 : doc.localStatus === "DEGRADED" ? 2 : 1;
+  const interval = Math.max(1, Number(config.probeIntervalMinutes) || 15) * minute;
+  if (doc.pending?.verified && doc.probe?.verdict === "DOWNGRADED" &&
+      now - doc.probe.at < interval) {
+    doc.probeState = "cached";
+    return null;
+  }
+  if (!busy) {
+    const cap = Math.max(0, Math.floor(Number(config.maxProbesPerDay ?? 12)));
+    const last = recent.at(-1);
+    const elapsed = now - (last?.at || 0);
+    const escalation = strength > (last?.strength || 0);
+    const retry = last && !["GENUINE", "DOWNGRADED"].includes(last.verdict);
+    if (last && ((retry && elapsed < minute) ||
+        (last.verdict === "GENUINE" && !escalation && elapsed < interval))) {
+      doc.probeState = retry ? "retry deferred" : "cached";
+      if (!retry && last.verdict === "GENUINE") doc.probe = { ...last, checkedAt: iso(last.at) };
+      doc.probeId = null;
+      return null;
+    }
+    if (!Number.isFinite(cap) || recent.length >= cap || (strength === 1 && cap >= 4 && recent.length >= cap - 2)) {
+      doc.probeState = "daily budget";
+      return null;
+    }
+    ledger.job = { id: randomUUID(), until: now + 45_000, threads: [] };
+    recent.push({ id: ledger.job.id, at: now, strength, verdict: "RUNNING" });
+    ledger.requests = recent;
+  }
+  const job = ledger.job;
+  if (!job.threads.includes(sessionId)) job.threads.push(sessionId);
+  const request = ledger.requests.at(-1);
+  request.strength = Math.max(request.strength, strength);
+  if (doc.probeId !== job.id) {
+    doc.probeEvidence = { tier: doc.tier, reasons: doc.reasons, turnId: doc.turnId, metrics: doc.metrics };
+  }
+  doc.probeStartedAt = job.until - 45_000;
+  doc.probeId = job.id;
+  doc.probeState = "checking";
+  writeJsonAtomic(file, ledger);
+  return busy ? null : { accountId, model, id: job.id };
+}
+
+function reserveDelivery(doc, config, now) {
+  if (!doc.pending) return null;
+  const channels = [];
+  const repeat = Number(config.cooldownMinutes) * minute;
+  for (const channel of ["desktop", "command"]) {
+    if (!(channel === "desktop" ? config.desktopNotify : config.onAlertCommand)) continue;
+    const d = doc.delivery[channel] ||= {};
+    if (d.until > now || (d.sentAt && (!(repeat > 0) || now - d.sentAt < repeat))) continue;
+    if (d.failures >= 3) continue;
+    d.until = now + 90_000;
+    channels.push(channel);
+  }
+  return channels.length ? { sessionId: doc.sessionId, incident: doc.pending.id, channels } : null;
+}
+
+export function reportDelivery(home, job, channel, ok, now = Date.now()) {
+  return transaction(home, () => {
+    const doc = readThread(home, job.sessionId);
+    if (!doc?.pending || doc.pending.id !== job.incident) return;
+    const d = doc.delivery[channel];
+    if (ok) doc.delivery[channel] = { sentAt: now, failures: 0 };
+    else {
+      d.failures = (d.failures || 0) + 1;
+      d.until = now + (d.failures === 1 ? 15_000 : minute);
+      d.failedAt = now;
+    }
+    save(home, doc);
+  });
+}
+
+export function retryDelivery(home, job, config, now = Date.now()) {
+  return transaction(home, () => {
+    const doc = readThread(home, job.sessionId);
+    if (!doc?.pending || doc.pending.id !== job.incident) return null;
+    const delivery = reserveDelivery(doc, config, now);
+    if (delivery) save(home, doc);
+    return delivery;
+  });
+}
+
+export function completeProbe(home, job, result, config, now = Date.now()) {
+  return transaction(home, () => {
+    const file = accountPath(home, job.accountId);
+    const ledger = readJsonSafe(file, {});
+    if (ledger.job?.id !== job.id || ledger.job.until < now) return [];
+    const request = ledger.requests.at(-1);
+    const matched = result.accountId === job.accountId && result.model === probedModel;
+    const rejected = matched && result.verdict === "DOWNGRADED" && result.httpStatus === 400;
+    const accepted = matched && result.verdict === "GENUINE" && result.completed;
+    const verdict = rejected ? "DOWNGRADED" : accepted ? "GENUINE" : "INCONCLUSIVE";
+    Object.assign(request, { verdict, httpStatus: result.httpStatus ?? null, usage: result.usage ?? null });
+    const deliveries = [];
+    for (const id of ledger.job.threads) {
+      const doc = readThread(home, id);
+      if (doc?.probeId !== job.id || doc.accountId !== job.accountId || !doc.autoVerify) continue;
+      doc.probeId = null;
+      doc.probe = { ...request, checkedAt: iso(now) };
+      doc.probeState = verdict;
+      if (rejected) {
+        openAlert(doc, now, true);
+        const delivery = reserveDelivery(doc, config, now);
+        if (delivery) deliveries.push(delivery);
+      } else if (accepted) {
+        clearAlert(doc, now, "audio accepted");
+        doc.status = "OK";
+      } else if (!doc.pending) doc.status = "INCONCLUSIVE";
+      delete doc.probeEvidence;
+      save(home, doc);
+    }
+    delete ledger.job;
+    writeJsonAtomic(file, ledger);
+    return deliveries;
+  });
+}
+
+// Deliver the UI notice once. Dismissing a native desktop banner has no
+// callback, so ordinary later turns must not recreate that banner.
+function takeNotice(doc, input) {
+  const p = doc.pending;
+  if (!p) return false;
+  if (p.announced) {
+    if (p.announced === "PostToolUse" && input.hook_event_name === "Stop" &&
+        p.announcedTurn === input.turn_id) {
+      p.announced = "Stop";
+      return true;
+    }
+    return false;
+  }
+  if (input.hook_event_name === "SessionStart" && input.source !== "resume") return false;
+  p.announced = input.hook_event_name || "PostToolUse";
+  p.announcedTurn = input.turn_id;
+  return true;
+}
+
 export function recordAudit(home, audit, input, config, now) {
   return transaction(home, () => {
     const id = audit.sessionId || input.session_id;
     const previous = readThread(home, id);
-    const old = previous?.accountId === audit.accountId ? previous : {};
-    const turn = input.turn_id || "legacy";
-    const event = input.hook_event_name || "PostToolUse";
-    const current = level(audit.status);
-    const acknowledgedLevel = audit.status === "OK" ? 0 : (old.acknowledgedLevel || 0);
-    const fresh = current > Math.max(acknowledgedLevel, level(old.pending?.status)) ||
-      (current > 0 && old.status === "OK" && current >= level(old.pending?.status));
-    const at = new Date(now).toISOString();
-    const pending = fresh ? {
-      status: audit.status, at, turnId: turn, tier: audit.tier,
-      scope: audit.scope, reasons: audit.reasons,
-    } : old.pending || null;
-    const repeat = pending && (current || turn === pending.turnId);
-    const end = event === "Stop" && repeat && old.lastStopTurn !== turn;
-    const show = event === "Stop" ? Boolean(end) : fresh;
+    const auto = config.autoVerify === true;
+    const old = previous?.version === 3 && previous.accountId === audit.accountId &&
+      previous.model === audit.model && previous.autoVerify === auto ? previous : {};
+    if (old.observedAt && (!audit.observedAt || old.observedAt > audit.observedAt)) {
+      return { doc: old, show: false };
+    }
     const doc = {
-      version: 2, checkedAt: audit.checkedAt, sessionId: id,
+      ...old, lastAlert: old.lastAlert || (previous?.accountId === audit.accountId ? previous?.lastAlert : null),
+      version: 3, checkedAt: audit.checkedAt, sessionId: id,
       accountId: audit.accountId, planType: audit.planType, sessionFile: audit.sessionFile,
-      status: audit.status, scope: audit.scope, tier: audit.tier,
+      model: audit.model, turnId: input.turn_id, sequence: audit.sequence,
+      observedAt: audit.observedAt, duplicates: audit.duplicates,
+      localStatus: audit.status, scope: "session", tier: audit.tier,
       confidence: audit.confidence, reasons: audit.reasons, metrics: audit.metrics,
-      baselineComparison: audit.baselineComparison,
-      pending, acknowledgedLevel, acknowledgedAt: fresh ? null : old.acknowledgedAt || null,
-      lastStopTurn: end ? turn : old.lastStopTurn || null,
-      lastInterruptTurn: old.lastInterruptTurn || null,
+      baselineComparison: audit.baselineComparison, pending: old.pending || null,
+      autoVerify: auto, status: audit.status, delivery: old.delivery || {},
     };
-    writeJsonAtomic(threadPath(home, id), doc);
-    writeJsonAtomic(getStatePath(home), doc); // v1 consumers: latest check, never used for routing
-    let external = false;
-    if (pending && current === 2) {
-      const key = audit.accountId || "thread:" + id;
-      const file = path.join(stateDir(home), "accounts", hash(key) + ".json");
-      const account = readJsonSafe(file) ?? readJsonSafe(getAlertLogPath(home))?.accounts?.[key];
-      const cooldown = (config.cooldownMinutes ?? 180) * 60000;
-      if (!account?.lastAlertMs || now - account.lastAlertMs >= cooldown) {
-        external = true;
-        writeJsonAtomic(file, { lastAlertMs: now, sessionId: id });
+    const changed = !old.version || old.sequence !== doc.sequence || old.observedAt !== doc.observedAt;
+    let probe = null;
+    if (audit.status === "OK") {
+      // Distinct observations only. Repeated hooks over one response cannot
+      // manufacture recovery or invalidate an active capability check.
+      doc.healthy = (old.healthy || 0) + Number(changed);
+      if ((!auto || doc.healthy >= 2 || (doc.metrics.ro < .28 && doc.metrics.zeroReasRate >= .12)) &&
+          (!doc.pending?.verified || doc.pending.announced || doc.delivery?.command?.sentAt || doc.delivery?.desktop?.sentAt)) {
+        clearAlert(doc, now, "recovered");
+        doc.acknowledgedAt = null;
+      }
+      if (doc.probeState !== "checking" || now - (doc.probeStartedAt || 0) > 45_000) {
+        doc.probeState = null;
+        doc.probeId = null;
+      }
+    } else if (audit.status === "SUSPECT" || audit.status === "DEGRADED") {
+      doc.healthy = 0;
+      if (auto) {
+        if (!doc.acknowledgedAt) probe = planProbe(home, doc, config, now);
+        doc.status = doc.probeState === "checking" ? "CHECKING"
+          : doc.probeState === "cached" && doc.probe?.verdict === "GENUINE" ? "OK"
+          : "INCONCLUSIVE";
+      } else if (audit.status === "DEGRADED") {
+        openAlert(doc, now, false);
       }
     }
-    return { doc, show, fresh, external };
+    if (doc.pending || doc.acknowledgedAt && doc.probe?.verdict === "DOWNGRADED" &&
+        audit.status !== "OK") doc.status = "DEGRADED";
+    else if (doc.probeState === "checking") doc.status = "CHECKING";
+    const show = takeNotice(doc, input);
+    const delivery = reserveDelivery(doc, config, now);
+    save(home, doc, true);
+    return { doc, show, probe, delivery };
   });
 }
 
-// No rollout scan here. Interrupt has a short timeout and resumed threads can
-// arrive before their log file is available.
 export function replayAlert(home, input) {
   const id = input.session_id;
-  if (!id || (input.hook_event_name === "SessionStart" && input.source !== "resume")) return null;
+  if (!id) return null;
   return transaction(home, () => {
-    const state = readThread(home, id);
-    if (!state?.pending) return null;
-    if (input.hook_event_name === "Stop") {
-      const turn = input.turn_id || "legacy";
-      if (state.lastStopTurn === turn || (state.status === "OK" && state.pending.turnId !== turn)) return null;
-      state.lastStopTurn = turn;
-      writeJsonAtomic(threadPath(home, id), state);
-    }
-    if (input.hook_event_name === "Interrupt") {
-      const turn = input.turn_id || "legacy";
-      if (state.lastInterruptTurn === turn) return null;
-      state.lastInterruptTurn = turn;
-      writeJsonAtomic(threadPath(home, id), state);
-    }
-    return { systemMessage: state.status === "OK"
-      ? "[codex-canary] Earlier routing alert · $codex-canary ack"
-      : warningText(state.pending) };
+    const doc = readThread(home, id);
+    if (!doc || !takeNotice(doc, input)) return null;
+    save(home, doc);
+    return { systemMessage: warningText(doc.pending) };
   });
 }

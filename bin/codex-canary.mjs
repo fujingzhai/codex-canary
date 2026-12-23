@@ -71,6 +71,9 @@ function formatLocalTime(isoStr) {
 
 function statusBadge(status) {
   switch (status) {
+    case "INCONCLUSIVE":
+    case "CHECKING":
+      return "[" + status + "]";
     case "DEGRADED":
       return "[DEGRADED]";
     case "SUSPECT":
@@ -84,12 +87,12 @@ function statusBadge(status) {
 
 function exitCodeForStatus(status) {
   if (status === "DEGRADED") return 2;
-  if (status === "SUSPECT") return 1;
+  if (["SUSPECT", "INCONCLUSIVE", "CHECKING"].includes(status)) return 1;
   return 0;
 }
 
 function printHelp() {
-  console.log(`codex-canary v${PKG.version} — Zero-extra-request passive sentinel for silent model downgrades in OpenAI Codex
+  console.log(`codex-canary v${PKG.version} — Local Codex routing audit and optional audio verification
 
 Usage:
   codex-canary [command] [options]
@@ -101,7 +104,7 @@ Commands:
   statusline        Serve the optional MCP status line over stdio
   install           Register Codex lifecycle hooks, built-in Skill, and optional detailed summary
   uninstall         Remove codex-canary hooks, runtime, Skill, and cached state
-  verify            Manual 1-request audio capability check (NEVER run automatically)
+  verify            Manual 1-request audio capability check
   hook              Internal hook handler invoked by Codex hooks.json (reads JSON from stdin)
 
 Options (report):
@@ -114,6 +117,8 @@ Options (report):
   --codex-home <p>  Override ~/.codex directory
 
 Options (install):
+  --auto-verify         Allow one background audio probe on suspicious activity
+  --no-auto-verify      Disable background network requests
   --statusline          Opt into the CLI footer (keeps existing providers)
   --no-summary-config   Leave model_reasoning_summary unchanged
   --no-skill            Do not install ~/.codex/skills/codex-canary/SKILL.md
@@ -234,7 +239,9 @@ async function main() {
   }
 
   if (command === "install") {
+    if (flags["auto-verify"] && flags["no-auto-verify"]) throw new Error("Choose one verification mode.");
     const res = installCanary({
+      autoVerify: flags["auto-verify"] ? true : flags["no-auto-verify"] ? false : undefined,
       statusline: Boolean(flags.statusline),
       codexHome,
       enableDetailedSummary: !flags["no-summary-config"],
@@ -252,6 +259,7 @@ async function main() {
     console.log(`codex-canary v${PKG.version} installed successfully!`);
     console.log(`  Runtime  : ${res.runtimeDir}`);
     console.log(`  Config   : ${res.configPath}`);
+    console.log("  Checks   : " + (res.autoVerify ? "background audio on suspicion" : "local only"));
     console.log(
       `  Hooks    : ${res.hooksResult.hooksJsonPath} (${res.hooksResult.events.join(", ")})`
     );
@@ -345,6 +353,12 @@ async function main() {
         `  steps=${m.count ?? 0} | R/O=${pct(m.ro)} | 0-reas=${pct(m.zeroReasRate)} | sum=${pct(m.summaryRate)} | lowRT=${m.lowRtSummaryCount ?? 0} | speed=${num(m.reasTpsMedian)} tok/s`
       );
       console.log("  session: " + state.sessionId);
+      if (state.autoVerify) {
+        console.log("  local=" + state.localStatus + " | probe=" + (state.probeState || "idle"));
+        if (state.probe) console.log("  last check: " + state.probe.checkedAt + " " + state.probe.verdict +
+          " | tokens=" + (state.probe.usage?.total ?? "unknown"));
+      }
+      if (state.lastAlert) console.log("  prior incident: " + state.lastAlert.resolution + " at " + state.lastAlert.closedAt);
       if (state.pending) {
         console.log("  unacknowledged: " + state.pending.status + " at " + state.pending.at);
         if (state.pending.reasons?.length) console.log("  at detection: " + state.pending.reasons.join("; "));
@@ -376,6 +390,7 @@ async function main() {
         console.log(
           `Headers : x-codex-safety-buffering-enabled=${res.safetyBuffering ?? "(absent)"} | active-limit=${res.activeLimit ?? "(absent)"}`
         );
+        if (res.usage) console.log("Tokens  : " + JSON.stringify(res.usage));
         if (res.errorMessage) {
           console.log(`Error   : ${res.errorMessage}`);
         }

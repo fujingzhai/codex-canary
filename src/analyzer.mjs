@@ -1,6 +1,5 @@
 import path from "node:path";
-import { getBaselineCachePath, readJsonSafe, writeJsonAtomic } from "./config.mjs";
-import { findRolloutFiles, parseRolloutFile, peekSessionMeta } from "./rollout.mjs";
+import { findRolloutFiles, parseRolloutFile } from "./rollout.mjs";
 
 export function median(values) {
   if (!values || values.length === 0) return null;
@@ -144,7 +143,6 @@ export function computeBaseline(parsedSessions, options = {}) {
 export function classifyWindow(steps, options = {}) {
   const { baseline = null, lowRtSummaryMaxTokens = 200 } = options;
   const metrics = summarizeSteps(steps, { lowRtSummaryMaxTokens });
-  const reasons = [];
 
   if (metrics.count === 0) {
     return {
@@ -169,225 +167,72 @@ export function classifyWindow(steps, options = {}) {
         }
       : null;
 
-  // Tier 1: Single-step high-precision anomaly on gpt-6.3-astra
-  // Empirically 0 / 3,289 normal steps vs 108 / 780 degraded steps.
-  if (metrics.lowRtSummaryCount >= 1) {
-    reasons.push(
-      `low_rt_summary: ${metrics.lowRtSummaryCount} step(s) emitted reasoning summary at rt < ${lowRtSummaryMaxTokens} (min rt=${metrics.lowRtSummaryMinRt})`
-    );
-    if (metrics.ro >= 0.35) {
-      reasons.push(`elevated R/O ratio (${(metrics.ro * 100).toFixed(1)}%)`);
-    }
-    if (metrics.reasTpsCount >= 3 && metrics.reasTpsMedian >= 43.5) {
-      reasons.push(`fast nano-class reasoning speed (${metrics.reasTpsMedian.toFixed(1)} tok/s)`);
-    }
-    return {
-      status: "DEGRADED",
-      tier: "tier1_low_rt_summary",
-      confidence: metrics.lowRtSummaryCount >= 2 || metrics.ro >= 0.30 ? "high" : "medium-high",
-      reasons,
-      metrics,
-      baseline,
-      baselineComparison,
-    };
+  const result = (status, tier, confidence, reason) => ({
+    status, tier, confidence, reasons: [reason], metrics, baseline, baselineComparison,
+  });
+  if (metrics.lowRtSummaryCount) {
+    return result("DEGRADED", "tier1_low_rt_summary", "high",
+      `low_rt_summary: ${metrics.lowRtSummaryCount} short summary step(s) below ${lowRtSummaryMaxTokens} tokens`);
   }
-
+  if (metrics.count >= 3 && metrics.count < 5 && metrics.zeroReasCount === 0 &&
+      metrics.ro >= .55 && metrics.summarySteps >= 2) {
+    return result("SUSPECT", "short_session", "low", "Early summary cluster needs corroboration");
+  }
   if (metrics.count < 5) {
-    return {
-      status: "INSUFFICIENT",
-      tier: null,
-      confidence: "none",
-      reasons: [`Only ${metrics.count} step(s) observed; need >= 5 steps for statistical audit`],
-      metrics,
-      baseline,
-      baselineComparison,
-    };
+    return result("INSUFFICIENT", null, "none", "Fewer than five independent responses");
   }
 
-  // Flagship heavy-reasoning speed veto: true gpt-6.3-astra thinking hard runs ~20-40 tok/s
-  const slowFlagshipVeto =
-    metrics.reasTpsCount >= 3 && metrics.reasTpsMedian < 40.5;
-
-  if (!slowFlagshipVeto) {
-    // Tier 2a: Summary-assisted convergence
-    if (
-      metrics.zeroReasRate <= 0.12 &&
-      metrics.ro >= 0.35 &&
-      metrics.summaryRate >= 0.25
-    ) {
-      reasons.push(
-        `high R/O (${(metrics.ro * 100).toFixed(1)}%), near-zero 0-reasoning skip (${(metrics.zeroReasRate * 100).toFixed(1)}%), elevated summary rate (${(metrics.summaryRate * 100).toFixed(1)}%)`
-      );
-      if (metrics.reasTpsCount >= 3) {
-        reasons.push(`reasoning speed ${metrics.reasTpsMedian.toFixed(1)} tok/s`);
-      }
-      return {
-        status: "DEGRADED",
-        tier: "tier2_multi_signal",
-        confidence: "high",
-        reasons,
-        metrics,
-        baseline,
-        baselineComparison,
-      };
-    }
-
-    // Tier 2b: Summary-free convergence (R/O + 0-reasoning + nano-class speed)
-    if (
-      metrics.zeroReasRate <= 0.10 &&
-      metrics.ro >= 0.38 &&
-      metrics.reasTpsCount >= 3 &&
-      metrics.reasTpsMedian >= 43.5
-    ) {
-      reasons.push(
-        `summary-free match: high R/O (${(metrics.ro * 100).toFixed(1)}%), low 0-reasoning (${(metrics.zeroReasRate * 100).toFixed(1)}%), fast reasoning (${metrics.reasTpsMedian.toFixed(1)} tok/s)`
-      );
-      return {
-        status: "DEGRADED",
-        tier: "tier2_summary_free_speed",
-        confidence: "high",
-        reasons,
-        metrics,
-        baseline,
-        baselineComparison,
-      };
-    }
-
-    // Tier 2c: Longer summary-free & timing-free window
-    if (
-      metrics.count >= 8 &&
-      metrics.zeroReasRate <= 0.10 &&
-      metrics.ro >= 0.42 &&
-      metrics.roMedian >= 0.27
-    ) {
-      reasons.push(
-        `sustained high R/O (${(metrics.ro * 100).toFixed(1)}%, step median ${(metrics.roMedian * 100).toFixed(1)}%) with low 0-reasoning (${(metrics.zeroReasRate * 100).toFixed(1)}%)`
-      );
-      return {
-        status: "DEGRADED",
-        tier: "tier2_sustained_ro",
-        confidence: "medium-high",
-        reasons,
-        metrics,
-        baseline,
-        baselineComparison,
-      };
-    }
-
-    // Tier 3: Personal self-baseline regime shift (generalizes to future models / custom efforts)
-    if (
-      baseline &&
-      baseline.sessionCount >= 5 &&
-      metrics.count >= 8 &&
-      baseline.roMedian > 0.02 &&
-      metrics.ro >= Math.max(0.38, baseline.roMedian * 2.3) &&
-      metrics.zeroReasRate <= Math.max(0.10, baseline.zeroReasMedian * 0.35) &&
-      (metrics.reasTpsCount < 3 ||
-        baseline.reasTpsMedian === null ||
-        metrics.reasTpsMedian >= Math.max(41.0, baseline.reasTpsMedian * 1.12))
-    ) {
-      reasons.push(
-        `sharp shift vs personal baseline: R/O ${(baseline.roMedian * 100).toFixed(1)}% -> ${(metrics.ro * 100).toFixed(1)}% (${(metrics.ro / baseline.roMedian).toFixed(1)}x), 0-reasoning ${(baseline.zeroReasMedian * 100).toFixed(1)}% -> ${(metrics.zeroReasRate * 100).toFixed(1)}%`
-      );
-      return {
-        status: "DEGRADED",
-        tier: "tier3_baseline_shift",
-        confidence: "medium-high",
-        reasons,
-        metrics,
-        baseline,
-        baselineComparison,
-      };
-    }
-
-    // Early warning: SUSPECT
-    if (
-      (metrics.zeroReasRate <= 0.10 && metrics.ro >= 0.36) ||
-      (baseline &&
-        baseline.sessionCount >= 5 &&
-        baseline.roMedian > 0.02 &&
-        metrics.ro >= Math.max(0.36, baseline.roMedian * 2.2) &&
-        metrics.zeroReasRate <= 0.10)
-    ) {
-      reasons.push(
-        `elevated R/O (${(metrics.ro * 100).toFixed(1)}%) and low 0-reasoning (${(metrics.zeroReasRate * 100).toFixed(1)}%)`
-      );
-      return {
-        status: "SUSPECT",
-        tier: "suspect_early_warning",
-        confidence: "medium",
-        reasons,
-        metrics,
-        baseline,
-        baselineComparison,
-      };
-    }
+  const slow = m => m.reasTpsCount >= 3 && m.reasTpsMedian < 40.5;
+  const fast = m => m.reasTpsCount >= 3 && m.reasTpsMedian >= 43.5;
+  const corroborated = m => m.count >= 5 && m.zeroReasRate <= 0.10 && m.ro >= 0.38 &&
+    !slow(m) && (fast(m) || (m.summarySteps >= 2 && m.summaryRate >= 0.25));
+  const long = options.longSteps?.length > steps.length
+    ? summarizeSteps(options.longSteps, { lowRtSummaryMaxTokens }) : metrics;
+  if (corroborated(metrics) && corroborated(long)) {
+    return result("DEGRADED", fast(metrics) ? "tier2_summary_free_speed" : "tier2_multi_signal",
+      "high", `Elevated reasoning corroborated by speed or summaries over ${metrics.count}/${long.count} steps`);
   }
 
-  return {
-    status: "OK",
-    tier: null,
-    confidence: "normal",
-    reasons: slowFlagshipVeto
-      ? [`normal flagship reasoning speed (${metrics.reasTpsMedian.toFixed(1)} tok/s)`]
-      : ["within expected flagship distribution"],
-    metrics,
-    baseline,
-    baselineComparison,
-  };
+  // A short change inside a long thread must not be hidden by the long window.
+  const tail = steps.slice(-5);
+  const burst = summarizeSteps(tail);
+  const summaryTurns = new Set(tail.filter(s => s.singleReasoningItem && s.hasSummary && s.turnId)
+    .map(s => s.turnId));
+  if (!burst.zeroReasCount && burst.summarySteps >= 3 && burst.ro >= .40 &&
+      burst.roMedian >= .30 && !slow(burst) &&
+      ((burst.multiSummarySteps >= 2 && tail.some(s => s.singleReasoningItem && s.multiSummary)) ||
+       summaryTurns.size >= 3)) {
+    return result("DEGRADED", "tier2_summary_burst", "medium-high",
+      "Concentrated reasoning summaries in the last five responses");
+  }
+  if (!slow(burst) && !burst.zeroReasCount && burst.ro >= .4 && burst.roMedian >= .3) {
+    return result("SUSPECT", "weak_burst", "low", "Short change in reasoning share needs corroboration");
+  }
+  if (!slow(metrics) && metrics.ro >= .36 && metrics.zeroReasRate <= .10) {
+    return result("SUSPECT", "weak_ratio", "low",
+      "Elevated reasoning share alone is insufficient for an alert");
+  }
+  return result("OK", null, "normal", "No strong anomaly in this window");
 }
 
-const BASELINE_CACHE_TTL_MS = 6 * 3600 * 1000;
-
-function loadOrComputeAccountBaseline(codexHome, accountId, currentRolloutPath, config, nowMs) {
-  const cachePath = getBaselineCachePath(codexHome);
-  const acctKey = accountId || "default";
-  const cache = readJsonSafe(cachePath, { accounts: {} });
-  const cached = cache?.accounts?.[acctKey];
-  if (cached && nowMs - (cached.computedAtMs || 0) < BASELINE_CACHE_TTL_MS) {
-    return cached.baseline ?? null;
+export function classifyRecent(steps, config = {}, baseline = null) {
+  const size = Math.max(5, Math.min(100, Math.floor(Number(config.windowSteps) || 20)));
+  const last = steps.at(-1);
+  let begin = steps.length;
+  while (begin > Math.max(0, steps.length - 3 * size)) {
+    const s = steps[begin - 1];
+    if (s.segment !== last.segment || s.model !== last.model) break;
+    begin--;
   }
-
-  const fileEntries = findRolloutFiles(codexHome, {
-    days: Math.max(config.baselineDays || 14, 2),
-    maxFiles: 200,
+  const recent = steps.slice(begin);
+  return classifyWindow(recent.slice(-size), {
+    baseline, lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens, longSteps: recent,
   });
-  const parsedList = [];
-  for (const entry of fileEntries) {
-    if (entry.path === currentRolloutPath) continue;
-    const peek = peekSessionMeta(entry.path);
-    if (accountId && peek?.accountId && peek.accountId !== accountId) continue;
-    const parsed = parseRolloutFile(entry.path, { targetModels: config.targetModels });
-    if (parsed?.meta.accountId === accountId && parsed.steps.length >= 5) {
-      parsedList.push(parsed);
-      if (parsedList.length >= 60) break;
-    }
-  }
-
-  const baseline = computeBaseline(parsedList, {
-    accountId,
-    excludePath: currentRolloutPath,
-    lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
-  });
-
-  try {
-    const nextCache = cache && typeof cache === "object" ? cache : { accounts: {} };
-    if (!nextCache.accounts) nextCache.accounts = {};
-    nextCache.accounts[acctKey] = { computedAtMs: nowMs, baseline };
-    writeJsonAtomic(cachePath, nextCache);
-  } catch {
-    // Non-fatal
-  }
-
-  return baseline;
 }
 
-/**
- * Audit an active session plus its account's recent cross-session sliding window.
- * Uses a 6-hour baseline cache and only scans recent 24h rollouts when needed,
- * keeping steady-state hook latency around ~10-25ms.
- */
-export function auditActiveSession(codexHome, currentRolloutPath, config) {
+// Keep live hooks independent of other rollouts. Baselines are descriptive
+// only, and are computed by the offline report.
+export function auditActiveSession(_codexHome, currentRolloutPath, config) {
   const current = parseRolloutFile(currentRolloutPath, {
     targetModels: config.targetModels,
   });
@@ -396,98 +241,8 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
   }
 
   const accountId = current.meta.accountId || null;
-  const nowMs = Date.now();
-  const windowCutoffMs = nowMs - (config.windowHours || 24) * 3600 * 1000;
-  const windowStepsLimit = config.windowSteps || 20;
-
-  const baseline = accountId && loadOrComputeAccountBaseline(
-    codexHome,
-    accountId,
-    currentRolloutPath,
-    config,
-    nowMs
-  );
-
-  // A historical Tier 1 hit must not keep a recovered thread red forever.
-  // Offline single-session reports still cover the complete log.
-  const sessionEval = classifyWindow(current.steps.slice(-windowStepsLimit), {
-    baseline,
-    lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
-  });
-
-  // Fast path: if current session already has >= windowStepsLimit steps or is clearly DEGRADED/recovered,
-  // skip scanning older 24h sessions altogether for minimum hook latency.
-  const currentClearlyRecovered =
-    current.steps.length >= 8 &&
-    sessionEval.status === "OK" &&
-    sessionEval.metrics.lowRtSummaryCount === 0 &&
-    sessionEval.metrics.ro < 0.28 &&
-    sessionEval.metrics.zeroReasRate >= 0.12;
-
-  let windowEval = sessionEval;
-
-  if (
-    accountId && sessionEval.status !== "DEGRADED" &&
-    !currentClearlyRecovered &&
-    current.steps.length < windowStepsLimit
-  ) {
-    const recentEntries = findRolloutFiles(codexHome, {
-      days: Math.ceil((config.windowHours || 24) / 24) + 1,
-      maxFiles: 40,
-    });
-    const recentSameAccount = [];
-    for (const entry of recentEntries) {
-      if (entry.path === currentRolloutPath) continue;
-      if (entry.mtimeMs < windowCutoffMs) continue;
-      const peek = peekSessionMeta(entry.path);
-      if (accountId && peek?.accountId && peek.accountId !== accountId) continue;
-      const parsed = parseRolloutFile(entry.path, { targetModels: config.targetModels });
-      if (parsed?.meta.accountId === accountId && parsed.steps.length > 0) {
-        recentSameAccount.push(parsed);
-        if (recentSameAccount.length >= 10) break;
-      }
-    }
-
-    if (recentSameAccount.length > 0) {
-      recentSameAccount.sort((a, b) => a.meta.mtimeMs - b.meta.mtimeMs);
-      const combinedSteps = [];
-      for (const r of recentSameAccount) {
-        for (const s of r.steps) {
-          if (!s.tsMs || s.tsMs >= windowCutoffMs) combinedSteps.push(s);
-        }
-      }
-      for (const s of current.steps) combinedSteps.push(s);
-      const windowSteps = combinedSteps.slice(-windowStepsLimit);
-      windowEval = classifyWindow(windowSteps, {
-        baseline,
-        lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
-      });
-    }
-  }
-
-  let effective = sessionEval;
-  let scope = "session";
-
-  if (sessionEval.status === "DEGRADED") {
-    effective = sessionEval;
-    scope = "session";
-  } else if (currentClearlyRecovered) {
-    effective = sessionEval;
-    scope = "session";
-  } else if (
-    sessionEval.status === "INSUFFICIENT" &&
-    (windowEval.status === "DEGRADED" || windowEval.status === "SUSPECT" || windowEval.status === "OK")
-  ) {
-    effective = windowEval;
-    scope = "account_window";
-  } else if (sessionEval.status === "OK" && windowEval.status === "DEGRADED" && current.steps.length < 8) {
-    effective = windowEval;
-    scope = "account_window";
-  } else if (sessionEval.status === "SUSPECT" && windowEval.status === "DEGRADED") {
-    effective = windowEval;
-    scope = "account_window";
-  }
-
+  const effective = classifyRecent(current.steps, config);
+  const last = current.steps.at(-1);
   return {
     checkedAt: new Date().toISOString(),
     accountId,
@@ -497,14 +252,16 @@ export function auditActiveSession(codexHome, currentRolloutPath, config) {
     sessionPath: currentRolloutPath,
     reasoningSummarySetting: current.meta.reasoningSummarySetting,
     status: effective.status,
-    scope,
+    scope: "session",
+    sequence: current.steps.length,
+    model: last?.model || null,
+    observedAt: last?.tsMs || null,
+    duplicates: current.meta.duplicates,
     tier: effective.tier,
     confidence: effective.confidence,
     reasons: effective.reasons,
     metrics: effective.metrics,
-    sessionMetrics: sessionEval.metrics,
-    windowMetrics: windowEval.metrics,
-    baseline,
+    sessionMetrics: effective.metrics,
     baselineComparison: effective.baselineComparison,
   };
 }
@@ -554,7 +311,7 @@ export function auditHistory(codexHome, config, options = {}) {
     });
 
     const recentWindowCutoff = Date.now() - (config.windowHours || 24) * 3600 * 1000;
-    const recentSteps = [];
+    const recentSessions = [];
     let latestPlan = null;
     let latestSummarySetting = null;
 
@@ -565,7 +322,8 @@ export function auditHistory(codexHome, config, options = {}) {
       }
 
       if (sess.meta.mtimeMs >= recentWindowCutoff) {
-        for (const st of sess.steps) recentSteps.push(st);
+        const tail = sess.steps.filter(st => st.tsMs >= recentWindowCutoff);
+        if (tail.length) recentSessions.push(tail);
       }
 
       if (sess.meta.mtimeMs >= reportCutoffMs && sess.steps.length >= minSteps) {
@@ -587,38 +345,11 @@ export function auditHistory(codexHome, config, options = {}) {
       }
     }
 
-    // If no steps in last 24h, evaluate the most recent session's tail steps
-    const tailSteps =
-      recentSteps.length > 0
-        ? recentSteps.slice(-(config.windowSteps || 20))
-        : list.length > 0
-          ? list[list.length - 1].steps.slice(-(config.windowSteps || 20))
-          : [];
-
-    const latestSession = list[list.length - 1];
-    const latestSessionEval = latestSession
-      ? classifyWindow(latestSession.steps, {
-          baseline,
-          lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
-        })
-      : null;
-
-    let acctEval = classifyWindow(tailSteps, {
-      baseline,
-      lowRtSummaryMaxTokens: config.lowRtSummaryMaxTokens,
-    });
-
-    // Respect recovery on latest session if clearly healthy
-    if (
-      latestSession &&
-      latestSession.steps.length >= 8 &&
-      latestSessionEval?.status === "OK" &&
-      latestSessionEval.metrics.lowRtSummaryCount === 0 &&
-      latestSessionEval.metrics.ro < 0.28 &&
-      latestSessionEval.metrics.zeroReasRate >= 0.12
-    ) {
-      acctEval = latestSessionEval;
-    }
+    // The account row describes its most recent active thread. Never make
+    // a synthetic session out of parallel transcripts, even in offline mode.
+    recentSessions.sort((a, b) => a.at(-1).tsMs - b.at(-1).tsMs);
+    const latestSession = list.at(-1);
+    const acctEval = classifyRecent(recentSessions.at(-1) || latestSession.steps, config, baseline);
 
     accounts.push({
       accountId: acct,

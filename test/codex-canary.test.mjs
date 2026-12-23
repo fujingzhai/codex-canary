@@ -455,7 +455,7 @@ test("verify helpers: silent WAV header, curl proxy CONNECT parsing, and verdict
   const genuineVerdict = interpretAudioProbeResult({
     status: 200,
     headers: { "x-codex-safety-buffering-enabled": "true", "x-codex-plan-type": "plus" },
-    body: "",
+    body: 'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":28,"output_tokens":5}}}\n\n',
     model: "gpt-6.3-astra",
   });
   assert.equal(genuineVerdict.verdict, "GENUINE");

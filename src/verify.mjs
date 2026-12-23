@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { getCodexHome, readJsonSafe } from "./config.mjs";
 
@@ -121,9 +120,11 @@ export function interpretAudioProbeResult({ status, headers, body, model }) {
   const activeLimit = headers["x-codex-active-limit"] ?? null;
 
   let errorMessage = null;
+  let structuredError = false;
   if (status >= 400 && body) {
     try {
       const parsed = JSON.parse(body);
+      structuredError = typeof (parsed?.detail ?? parsed?.error?.message ?? parsed?.error) === "string";
       errorMessage =
         parsed?.detail ||
         parsed?.error?.message ||
@@ -135,14 +136,30 @@ export function interpretAudioProbeResult({ status, headers, body, model }) {
   }
 
   const audioUnsupported =
-    status === 400 &&
+    status === 400 && structuredError &&
     typeof errorMessage === "string" &&
-    /audio input is not supported/i.test(errorMessage);
+    /^audio input is not supported\b/i.test(errorMessage);
 
   let verdict = "INCONCLUSIVE";
   let summary = "";
 
+  let usage = null;
+  let completed = false;
   if (status === 200) {
+    for (const line of (body || "").split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      let event;
+      try { event = JSON.parse(line.slice(5)); } catch { continue; }
+      if (event.type !== "response.completed" || event.response?.status !== "completed") continue;
+      completed = true;
+      const u = event.response.usage;
+      if (u && Number.isSafeInteger(u.input_tokens) && Number.isSafeInteger(u.output_tokens)) {
+        usage = { input: u.input_tokens, output: u.output_tokens, total: u.input_tokens + u.output_tokens };
+      }
+    }
+  }
+
+  if (completed) {
     verdict = "GENUINE";
     summary =
       safetyBuffering === "true"
@@ -160,7 +177,7 @@ export function interpretAudioProbeResult({ status, headers, body, model }) {
   }
 
   return {
-    verdict,
+    verdict, completed, usage,
     model,
     httpStatus: status,
     safetyBuffering,
@@ -198,130 +215,49 @@ export function buildAudioProbeRequestBody({
   };
 }
 
-/**
- * Execute a SINGLE manual-only native audio capability probe against the official Codex endpoint.
- * Uses curl with stdin config (`-K -`) so OAuth tokens never appear in process arguments (`ps aux`).
- */
+// Fixed destination, no redirects, no prompt history. Keep credentials off argv and disk.
 export async function runAudioVerifyProbe(options = {}) {
-  const codexHome = options.codexHome || getCodexHome();
-  const model = options.model || "gpt-6.3-astra";
-  const timeoutSec = options.timeoutSec || 25;
-
+  const { codexHome = getCodexHome(), model = "gpt-6.3-astra", timeoutSec = 20,
+    expectedAccountId } = options;
   const { accessToken, accountId, planType } = loadCodexAuth(codexHome);
-  const wavBase64 = buildSilentWavBase64(0.2, 8000);
-
-  const requestBody = JSON.stringify(
-    buildAudioProbeRequestBody({ model, wavBase64 })
-  );
-
-  // Prefer curl because it natively honors HTTP/HTTPS/SOCKS5 proxies & system proxy settings.
-  const curlCheck = spawnSync("curl", ["--version"], { encoding: "utf8" });
-  if (curlCheck.status === 0) {
-    // Pass sensitive Authorization header via curl config on stdin? Note curl cannot read both
-    // -K - and --data-binary @- from stdin simultaneously, so write body to a temp 0600 file or
-    // config to a temp 0600 file and remove in finally.
-    const tmpDir = path.join(codexHome, "cache");
-    fs.mkdirSync(tmpDir, { recursive: true });
-    const cfgPath = path.join(tmpDir, `.canary-probe-${process.pid}-${Date.now()}.cfg`);
-    try {
-      const cfgLines = [
-        `header = "Authorization: Bearer ${accessToken}"`,
-        `header = "Content-Type: application/json"`,
-        `header = "Accept: text/event-stream"`,
-        `header = "Originator: codex_cli_rs"`,
-      ];
-      if (accountId) {
-        cfgLines.push(`header = "ChatGPT-Account-Id: ${accountId}"`);
-      }
-      fs.writeFileSync(cfgPath, cfgLines.join("\n") + "\n", { mode: 0o600 });
-
-      const res = spawnSync(
-        "curl",
-        [
-          "-sS",
-          "-i",
-          "--max-time",
-          String(timeoutSec),
-          "-K",
-          cfgPath,
-          "-X",
-          "POST",
-          "--data-binary",
-          "@-",
-          RESPONSES_URL,
-        ],
-        {
-          input: requestBody,
-          encoding: "utf8",
-          maxBuffer: 2 * 1024 * 1024,
-        }
-      );
-
-      if (res.error) {
-        throw res.error;
-      }
-      if (res.status !== 0 && !res.stdout) {
-        throw new Error(`curl failed (exit ${res.status}): ${(res.stderr || "").trim()}`);
-      }
-
-      const parsed = parseCurlHttpOutput(res.stdout || "");
-      return {
-        checkedAt: new Date().toISOString(),
-        accountId,
-        jwtPlanType: planType,
-        transport: "curl",
-        ...interpretAudioProbeResult({ ...parsed, model }),
-      };
-    } finally {
-      try {
-        fs.unlinkSync(cfgPath);
-      } catch {
-        // ignore
-      }
-    }
+  if (expectedAccountId && accountId !== expectedAccountId) {
+    throw new Error("Codex account changed");
   }
-
-  // Fallback to Node fetch
+  if ([accessToken, accountId].some(v => v && !/^[a-zA-Z0-9_.~+\/=:-]+$/.test(v))) {
+    throw new Error("Invalid credential format");
+  }
+  const requestBody = JSON.stringify(buildAudioProbeRequestBody({
+    model, wavBase64: buildSilentWavBase64(),
+  }));
   const headers = {
-    Authorization: `Bearer ${accessToken}`,
-    "Content-Type": "application/json",
-    Accept: "text/event-stream",
-    Originator: "codex_cli_rs",
+    Authorization: 'Bearer ' + accessToken,
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    Originator: 'codex_cli_rs',
   };
-  if (accountId) headers["ChatGPT-Account-Id"] = accountId;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutSec * 1000);
-  try {
-    const resp = await fetch(RESPONSES_URL, {
-      method: "POST",
-      headers,
-      body: requestBody,
-      signal: controller.signal,
+  if (accountId) headers['ChatGPT-Account-Id'] = accountId;
+  const config = Object.entries(headers).map(([k, v]) => 'header = ' + JSON.stringify(k + ': ' + v));
+  config.push('data-binary = ' + JSON.stringify(requestBody));
+  const curl = spawnSync("curl", ["-q", "-sS", "-i", "--max-time", String(timeoutSec),
+    "-K", "-", RESPONSES_URL], {
+    input: config.join("\n") + "\n", encoding: "utf8", timeout: (timeoutSec + 2) * 1000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  let parsed;
+  let transport = "curl";
+  if (curl.error?.code === "ENOENT") {
+    transport = "fetch";
+    const response = await fetch(RESPONSES_URL, {
+      method: "POST", headers, body: requestBody, redirect: "error",
+      signal: AbortSignal.timeout(timeoutSec * 1000),
     });
-    const respHeaders = {};
-    resp.headers.forEach((v, k) => {
-      respHeaders[k.toLowerCase()] = v;
-    });
-    const bodyText = resp.status >= 400 ? await resp.text() : "";
-    try {
-      await resp.body?.cancel();
-    } catch {
-      // ignore
-    }
-    return {
-      checkedAt: new Date().toISOString(),
-      accountId,
-      jwtPlanType: planType,
-      transport: "fetch",
-      ...interpretAudioProbeResult({
-        status: resp.status,
-        headers: respHeaders,
-        body: bodyText,
-        model,
-      }),
-    };
-  } finally {
-    clearTimeout(timer);
+    parsed = { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
+  } else {
+    if (curl.status !== 0) throw new Error("Audio check transport failed (curl " + (curl.status ?? "timeout") + ")");
+    parsed = parseCurlHttpOutput(curl.stdout || "");
   }
+  return {
+    checkedAt: new Date().toISOString(), accountId, jwtPlanType: planType, transport,
+    ...interpretAudioProbeResult({ ...parsed, model }),
+  };
 }

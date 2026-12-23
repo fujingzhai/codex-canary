@@ -23,6 +23,8 @@ export function renderStatus(home, snapshot) {
       children: ["⚠ Canary · " + label + (model ? " · " + model : "")] };
   }
   if (state?.status === "OK") label = "OK";
+  else if (state?.status === "CHECKING") label = "checking";
+  else if (state?.status === "INCONCLUSIVE") label = "unverified";
   else if (state?.status === "INSUFFICIENT") label = "sampling";
   else if (state?.acknowledgedAt) label = state.status + " (ack)";
   else label = "waiting";

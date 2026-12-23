@@ -1,3 +1,4 @@
+import { migrateAlerts } from "./alerts.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -274,10 +275,12 @@ export function installCanary(options = {}) {
   const mergedCfg = {
     ...DEFAULT_CONFIG,
     ...existingCfg,
+    ...(options.autoVerify !== undefined ? { autoVerify: options.autoVerify } : {}),
     ...(options.desktopNotify !== undefined ? { desktopNotify } : {}),
     ...(onAlertCommand !== undefined ? { onAlertCommand } : {}),
   };
   writeJsonAtomic(cfgPath, mergedCfg);
+  migrateAlerts(codexHome, mergedCfg.autoVerify);
 
   // 3. Register hooks in ~/.codex/hooks.json
   const hooksJsonPath = path.join(codexHome, "hooks.json");
@@ -311,6 +314,7 @@ export function installCanary(options = {}) {
     entryPath,
     runnerCmd,
     configPath: cfgPath,
+    autoVerify: mergedCfg.autoVerify,
     hooksResult,
     summaryResult,
     statuslineResult,

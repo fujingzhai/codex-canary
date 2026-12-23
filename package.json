@@ -1,7 +1,7 @@
 {
   "name": "codex-canary",
-  "version": "0.2.0",
-  "description": "Zero-extra-request passive sentinel that detects silent model downgrades in OpenAI Codex CLI & Desktop App.",
+  "version": "0.3.0",
+  "description": "Local routing diagnostics with optional background audio verification for Codex CLI and desktop.",
   "type": "module",
   "license": "MIT",
   "engines": {

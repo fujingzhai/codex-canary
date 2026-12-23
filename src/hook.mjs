@@ -1,26 +1,8 @@
 import { auditActiveSession } from "./analyzer.mjs";
 import { getCodexHome, loadConfig } from "./config.mjs";
 import { recordAudit, replayAlert, warningText } from "./alerts.mjs";
-import { queueNotifications } from "./notify.mjs";
+import { queueWork } from "./notify.mjs";
 import { resolveSessionRollout } from "./rollout.mjs";
-
-function formatShortAlert(audit) {
-  const m = audit.metrics || {};
-  const roPct = m.ro !== null ? `${(m.ro * 100).toFixed(1)}%` : "n/a";
-  const zrPct =
-    m.zeroReasRate !== null ? `${(m.zeroReasRate * 100).toFixed(1)}%` : "n/a";
-  const tps =
-    m.reasTpsMedian !== null ? `${m.reasTpsMedian.toFixed(1)} tok/s` : "n/a";
-  const acct = audit.accountId ? audit.accountId.slice(0, 8) : "unknown";
-  const parts = [`R/O=${roPct}`, `0-reas=${zrPct}`, `speed=${tps}`];
-  if (m.lowRtSummaryCount > 0) {
-    parts.unshift(`low-rt-summary=${m.lowRtSummaryCount} (min rt=${m.lowRtSummaryMinRt})`);
-  }
-  return {
-    acct,
-    metricsSummary: parts.join(", "),
-  };
-}
 
 /**
  * Evaluate hook payload from Codex (`PostToolUse`, `Stop`, `SessionStart`, `Interrupt`),
@@ -66,26 +48,16 @@ export function handleHookEvent(hookInput, options = {}) {
     return null;
   }
 
-  const { doc, fresh, external, show } = recordAudit(codexHome, audit, hookInput, config, nowMs);
-  if (!doc.pending) return null;
-  const systemMessage = warningText(doc.pending);
-  const { acct, metricsSummary } = formatShortAlert(audit);
-  if (external && !dryNotify && (config.desktopNotify || config.onAlertCommand)) {
-    queueNotifications(config, {
-      event: "downgrade_suspected", status: audit.status, accountId: audit.accountId,
-      planType: audit.planType, sessionId: doc.sessionId, tier: audit.tier,
-      metrics: audit.metrics, reasons: audit.reasons, checkedAt: audit.checkedAt,
-      message: systemMessage + " (" + acct + ") " + metricsSummary,
-    });
-  }
+  const { doc, show, delivery, probe } = recordAudit(codexHome, audit, hookInput, config, nowMs);
+  if (!dryNotify && (probe || delivery)) queueWork({ codexHome, probe, delivery });
   if (!show) return null;
-  if (eventName === "PostToolUse" && fresh && audit.status === "DEGRADED" &&
-      config.injectContextOnDegraded) {
+  const systemMessage = warningText(doc.pending);
+  if (eventName === "PostToolUse" && config.injectContextOnDegraded) {
     return {
       systemMessage,
       hookSpecificOutput: {
         hookEventName: eventName,
-        additionalContext: "[codex-canary notice] Briefly flag the suspected model downgrade in your next message. Offer $codex-canary verify. Only run it if the user asks.",
+        additionalContext: systemMessage + ". Use status for evidence.",
       },
     };
   }

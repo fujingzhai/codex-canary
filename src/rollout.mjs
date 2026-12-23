@@ -41,6 +41,13 @@ export function parseRolloutFile(filePath, options = {}) {
   let lastRateLimits = null;
 
   const steps = [];
+  const seenResponses = new Set();
+  let turnId = null;
+  let lastTotal = null;
+  let awaitingSnapshot = false;
+  let duplicates = 0;
+  let segment = 0;
+  let previousModel = null;
   const modelsSeen = new Set();
 
   for (let i = 0; i < lines.length; i++) {
@@ -71,6 +78,13 @@ export function parseRolloutFile(filePath, options = {}) {
       continue;
     }
 
+    if (type === "turn_context" || (type === "event_msg" && payload.type === "task_started")) {
+      if (payload.turn_id && payload.turn_id !== turnId) {
+        stepReasoningItems = [];
+        stepReasoningDurationsSec = [];
+        turnId = payload.turn_id;
+      }
+    }
     if (type === "turn_context") {
       if (payload.model) currentModel = payload.model;
       if (payload.effort !== undefined) currentEffort = payload.effort;
@@ -117,7 +131,10 @@ export function parseRolloutFile(filePath, options = {}) {
       continue;
     }
 
-    if (type === "event_msg" && ptype === "token_count") {
+    // New clients log one usage record per response and may repeat the
+    // cumulative snapshot on rate-limit updates. Older clients only log snapshots.
+    const record = type === "token_usage_record" || (type === "event_msg" && ptype === "token_usage_record");
+    if (record || (type === "event_msg" && ptype === "token_count")) {
       if (payload.rate_limits && typeof payload.rate_limits === "object") {
         lastRateLimits = payload.rate_limits;
         if (payload.rate_limits.plan_type) {
@@ -125,25 +142,42 @@ export function parseRolloutFile(filePath, options = {}) {
         }
       }
 
-      const lastUsage = payload.info?.last_token_usage;
+      const lastUsage = record ? payload.usage : payload.info?.last_token_usage;
+      if (!lastUsage) continue;
+      const model = record && payload.model || currentModel;
+      const total = payload.info?.total_token_usage?.total_tokens;
+      const responseId = record && payload.response_id;
+      const duplicate = record ? responseId && seenResponses.has(responseId)
+        : awaitingSnapshot || (total != null && total === lastTotal);
+      if (responseId) seenResponses.add(responseId);
+      const lastSnapshotTotal = lastTotal;
+      if (total != null) lastTotal = total;
+      awaitingSnapshot = record;
+      if (duplicate) {
+        if (record || total != null && total === lastSnapshotTotal) duplicates++;
+        continue;
+      }
+      if (model !== previousModel) segment++;
+      previousModel = model;
       const ot = Number(lastUsage?.output_tokens || 0);
       const rt = Number(lastUsage?.reasoning_output_tokens || 0);
 
-      if (ot > 0 && currentModel) {
-        modelsSeen.add(currentModel);
-        if (!targetSet || targetSet.has(currentModel)) {
+      if (ot > 0 && rt >= 0 && rt <= ot && model) {
+        modelsSeen.add(model);
+        if (!targetSet || targetSet.has(model)) {
           const rItemCount = stepReasoningItems.length;
           const hasSummary = stepReasoningItems.some((r) => r.summaryCount > 0);
           const multiSummary = stepReasoningItems.some((r) => r.summaryCount >= 2);
           const totalReasonDur = stepReasoningDurationsSec.reduce((a, b) => a + b, 0);
           const reasTps =
-            rt >= 30 && totalReasonDur >= 0.3 ? rt / totalReasonDur : null;
+            rt >= 30 && totalReasonDur >= 0.3 && rt / totalReasonDur <= 100
+              ? rt / totalReasonDur : null;
 
           const tsMs = tsStr ? Date.parse(tsStr) : NaN;
           steps.push({
             ts: tsStr,
             tsMs: Number.isFinite(tsMs) ? tsMs : null,
-            model: currentModel,
+            model, segment, turnId: payload.turn_id || turnId,
             effort: currentEffort || null,
             summarySetting: currentSummarySetting || null,
             ot,
@@ -171,6 +205,7 @@ export function parseRolloutFile(filePath, options = {}) {
     mtimeMs = Date.now();
   }
 
+  meta.duplicates = duplicates;
   meta.lastTimestamp = lastTimestamp;
   meta.mtimeMs = mtimeMs;
   meta.models = Array.from(modelsSeen);

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { acknowledge, pendingThreads, readThread, recordAudit, threadPath } from "../src/alerts.mjs";
+import { reportDelivery, acknowledge, pendingThreads, readThread, recordAudit, threadPath } from "../src/alerts.mjs";
 import { getStatePath, readJsonSafe, writeJsonAtomic } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
 import { installCanary, uninstallCanary } from "../src/installer.mjs";
@@ -44,7 +44,7 @@ function fixture(home, id, accountId = "a", healthy = 0) {
   return log;
 }
 
-test("mid-turn, end, next turn, resume and interruption have independent delivery", (t) => {
+test("one mid-turn and one end notice, no replay after dismissing a banner", (t) => {
   const home = temp(t);
   const log = fixture(home, "one");
   const run = (name, turn, extra) => handleHookEvent({
@@ -56,10 +56,10 @@ test("mid-turn, end, next turn, resume and interruption have independent deliver
   const stop = run("Stop");
   assert.deepEqual(stop, { systemMessage: first.systemMessage });
   assert.equal(run("Stop"), null);
-  assert.deepEqual(run("Stop", "t2"), stop);
+  assert.equal(run("Stop", "t2"), null);
   assert.equal(run("SessionStart", "t3", { source: "startup" }), null);
-  assert.deepEqual(run("SessionStart", "t3", { source: "resume" }), stop);
-  assert.deepEqual(run("Interrupt", "t3"), stop);
+  assert.equal(run("SessionStart", "t3", { source: "resume" }), null);
+  assert.equal(run("Interrupt", "t3"), null);
   assert.equal(run("Interrupt", "t3"), null);
   assert.equal(run("PostToolUse", "t4", { agent_id: "subagent" }), null);
   acknowledge(home, "one");
@@ -72,23 +72,24 @@ test("mid-turn, end, next turn, resume and interruption have independent deliver
 test("suspect, escalation, cooldown, ack, recovery and recurrence", (t) => {
   const home = temp(t);
   const emit = (status, ms = 0, turn = "t1") =>
-    recordAudit(home, state("one", status), event("PostToolUse", "one", turn), config, start + ms);
-  assert.equal(emit("SUSPECT").show, true);
+    recordAudit(home, state("one", status), event("PostToolUse", "one", turn), { ...config, onAlertCommand: "test", cooldownMinutes: 180 }, start + ms);
+  assert.equal(emit("SUSPECT").show, false);
   assert.equal(emit("SUSPECT").show, false);
   acknowledge(home, "one");
   assert.equal(emit("SUSPECT").show, false);
   const serious = emit("DEGRADED");
   assert.equal(serious.show, true);
-  assert.equal(serious.external, true);
-  assert.equal(emit("DEGRADED", 200).external, false);
-  assert.equal(emit("DEGRADED", 10800001).external, true);
+  assert.ok(serious.delivery);
+  reportDelivery(home, serious.delivery, "command", true, start);
+  assert.equal(emit("DEGRADED", 200).delivery, null);
+  assert.ok(emit("DEGRADED", 10800001).delivery);
   acknowledge(home, "one");
-  assert.equal(emit("DEGRADED", 21600002).external, false);
+  assert.equal(emit("DEGRADED", 21600002).delivery, null);
   assert.equal(emit("OK").doc.pending, null);
-  assert.equal(emit("DEGRADED", 21600003, "t2").fresh, true);
+  assert.equal(emit("DEGRADED", 21600003, "t2").show, true);
 });
 
-test("a live recovery retains the earlier alert until ack", (t) => {
+test("recovery archives history and removes stale banners", (t) => {
   const home = temp(t);
   const run = turn => handleHookEvent(event("Stop", "one", turn), { codexHome: home, config });
   fixture(home, "one");
@@ -97,17 +98,18 @@ test("a live recovery retains the earlier alert until ack", (t) => {
   assert.equal(run("t2"), null);
   const recovered = readThread(home, "one");
   assert.equal(recovered.status, "OK");
-  assert.equal(recovered.pending.status, "DEGRADED");
-  assert.match(JSON.stringify(renderStatus(home, { thread: { id: "one" } })), /Earlier alert/);
+  assert.equal(recovered.pending, null);
+  assert.equal(recovered.lastAlert.status, "DEGRADED");
+  assert.doesNotMatch(JSON.stringify(renderStatus(home, { thread: { id: "one" } })), /Earlier alert/);
   assert.equal(acknowledge(home, "one").status, "OK");
   assert.equal(pendingThreads(home).length, 0);
 });
 
-test("per-account cooldown, per-thread acknowledgement and path safety", (t) => {
+test("independent incidents in different threads, per-thread acknowledgement and path safety", (t) => {
   const home = temp(t);
-  for (const [id, acct, ext] of [["one", "a", true], ["two", "a", false], ["three", "b", true]]) {
-    const r = recordAudit(home, state(id, "DEGRADED", acct), event("Stop", id), config, start);
-    assert.equal(r.external, ext);
+  for (const [id, acct, ext] of [["one", "a", true], ["two", "a", true], ["three", "b", true]]) {
+    const r = recordAudit(home, state(id, "DEGRADED", acct), event("Stop", id), { ...config, desktopNotify: true }, start);
+    assert.equal(Boolean(r.delivery), ext);
     assert.equal(r.show, true);
   }
   assert.throws(() => threadPath(home, "../bad"));

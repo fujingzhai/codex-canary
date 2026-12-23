@@ -172,6 +172,32 @@ export function interpretAudioProbeResult({ status, headers, body, model }) {
   };
 }
 
+export function buildAudioProbeRequestBody({
+  model = "gpt-6.3-astra",
+  wavBase64,
+  effort = "low",
+}) {
+  return {
+    model,
+    instructions: "",
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "Reply with OK only." },
+          {
+            type: "input_audio",
+            audio_url: `data:audio/wav;base64,${wavBase64}`,
+          },
+        ],
+      },
+    ],
+    reasoning: { effort },
+    stream: true,
+    store: false,
+  };
+}
+
 /**
  * Execute a SINGLE manual-only native audio capability probe against the official Codex endpoint.
  * Uses curl with stdin config (`-K -`) so OAuth tokens never appear in process arguments (`ps aux`).
@@ -184,25 +210,9 @@ export async function runAudioVerifyProbe(options = {}) {
   const { accessToken, accountId, planType } = loadCodexAuth(codexHome);
   const wavBase64 = buildSilentWavBase64(0.2, 8000);
 
-  const requestBody = JSON.stringify({
-    model,
-    instructions: "",
-    input: [
-      {
-        role: "user",
-        content: [
-          { type: "input_text", text: "Reply with OK only." },
-          {
-            type: "input_audio",
-            input_audio: { data: wavBase64, format: "wav" },
-          },
-        ],
-      },
-    ],
-    reasoning: { effort: "low" },
-    stream: true,
-    store: false,
-  });
+  const requestBody = JSON.stringify(
+    buildAudioProbeRequestBody({ model, wavBase64 })
+  );
 
   // Prefer curl because it natively honors HTTP/HTTPS/SOCKS5 proxies & system proxy settings.
   const curlCheck = spawnSync("curl", ["--version"], { encoding: "utf8" });

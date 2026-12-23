@@ -21,6 +21,7 @@ import {
 } from "../src/installer.mjs";
 import { parseRolloutFile } from "../src/rollout.mjs";
 import {
+  buildAudioProbeRequestBody,
   buildSilentWavBase64,
   interpretAudioProbeResult,
   parseCurlHttpOutput,
@@ -423,10 +424,17 @@ test("installCanary and uninstallCanary full roundtrip in isolated CODEX_HOME", 
 });
 
 test("verify helpers: silent WAV header, curl proxy CONNECT parsing, and verdict logic", () => {
-  const wav = Buffer.from(buildSilentWavBase64(0.2, 8000), "base64");
+  const wavBase64 = buildSilentWavBase64(0.2, 8000);
+  const wav = Buffer.from(wavBase64, "base64");
   assert.equal(wav.subarray(0, 4).toString("ascii"), "RIFF");
   assert.equal(wav.subarray(8, 12).toString("ascii"), "WAVE");
   assert.equal(wav.length, 44 + 0.2 * 8000 * 2);
+
+  const reqBody = buildAudioProbeRequestBody({ model: "gpt-6.3-astra", wavBase64 });
+  const audioPart = reqBody.input[0].content[1];
+  assert.equal(audioPart.type, "input_audio");
+  assert.equal(audioPart.audio_url, `data:audio/wav;base64,${wavBase64}`);
+  assert.equal("input_audio" in audioPart, false);
 
   const rawCurl = [
     "HTTP/1.1 200 Connection established\r\n\r\n",

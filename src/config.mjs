@@ -9,6 +9,7 @@ export const DEFAULT_CONFIG = {
   desktopNotify: true,
   injectContextOnDegraded: true,
   onAlertCommand: null,
+  nodePath: null,
   autoVerify: false,
   probeIntervalMinutes: 15,
   maxProbesPerDay: 12,

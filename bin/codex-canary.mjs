@@ -14,7 +14,7 @@ import {
   readJsonSafe,
 } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
-import { installCanary, uninstallCanary } from "../src/installer.mjs";
+import { findMissingNodePaths, installCanary, uninstallCanary } from "../src/installer.mjs";
 import { parseRolloutFile } from "../src/rollout.mjs";
 import { runAudioVerifyProbe } from "../src/verify.mjs";
 
@@ -91,6 +91,14 @@ function exitCodeForStatus(status) {
   return 0;
 }
 
+// Goes to stderr so --json output stays parseable.
+function warnMissingNode(codexHome) {
+  const missing = findMissingNodePaths(codexHome);
+  if (!missing.length) return;
+  console.error("Warning: codex-canary is not monitoring. The Node.js binary it was installed with is gone: " +
+    missing.join(", ") + "\nRepair: npx -y codex-canary@latest install");
+}
+
 function printHelp() {
   console.log(`codex-canary v${PKG.version} — Local Codex routing audit and optional audio verification
 
@@ -121,6 +129,7 @@ Options (install):
   --no-auto-verify      Disable background network requests
   --statusline          Opt into the CLI footer (keeps existing providers)
   --no-summary-config   Leave model_reasoning_summary unchanged
+  --node <path>         Node.js binary for the hooks, kept on upgrade ("auto" to reset)
   --no-skill            Do not install ~/.codex/skills/codex-canary/SKILL.md
   --no-desktop-notify   Disable OS desktop notifications
   --on-alert <cmd>      Custom shell command executed on DEGRADED alert (receives JSON on stdin)
@@ -244,6 +253,7 @@ async function main() {
       autoVerify: flags["auto-verify"] ? true : flags["no-auto-verify"] ? false : undefined,
       statusline: Boolean(flags.statusline),
       codexHome,
+      node: flags.node,
       enableDetailedSummary: !flags["no-summary-config"],
       installSkill: !flags["no-skill"],
       desktopNotify: flags["no-desktop-notify"] ? false : undefined,
@@ -258,6 +268,7 @@ async function main() {
 
     console.log(`codex-canary v${PKG.version} installed successfully!`);
     console.log(`  Runtime  : ${res.runtimeDir}`);
+    console.log(`  Node.js  : ${res.nodePath}`);
     console.log(`  Config   : ${res.configPath}`);
     console.log("  Checks   : " + (res.autoVerify ? "background audio on suspicion" : "local only"));
     console.log(
@@ -312,6 +323,8 @@ async function main() {
   }
 
   if (command === "statusline") return serveStatusline(codexHome);
+
+  if (command === "status" || command === "report") warnMissingNode(codexHome);
 
   if (command === "status" || command === "ack") {
     if (flags.session !== undefined && typeof flags.session !== "string") {

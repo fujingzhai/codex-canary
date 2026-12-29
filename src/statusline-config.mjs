@@ -16,7 +16,7 @@ function save(file, before, after) {
 
 // Edit only our own marked lines. For unusual TOML forms let the user choose
 // a provider from Codex instead of rewriting unrelated TOML.
-export function configureStatusline(file, home, entry) {
+export function configureStatusline(file, home, entry, nodePath = process.execPath) {
   const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   const eol = before.includes("\r\n") ? "\r\n" : "\n";
   const rows = before.split(/\r?\n/);
@@ -31,18 +31,46 @@ export function configureStatusline(file, home, entry) {
   const index = rows.findIndex(line => /^\s*\[\s*(?:tui|"tui"|'tui')\s*\]\s*(?:#.*)?$/.test(line));
   if (index < 0) rows.push(tui, provider);
   else rows.splice(index + 1, 0, provider);
-  rows.push(begin, "[mcp_servers.codex-canary]", "command = " + JSON.stringify(process.execPath),
+  rows.push(begin, "[mcp_servers.codex-canary]", "command = " + JSON.stringify(nodePath),
     "args = " + JSON.stringify([entry, "statusline", "--codex-home", home]), end, "");
   return save(file, before, rows.join(eol));
+}
+
+function findManagedBlock(rows) {
+  const index = rows.indexOf(begin);
+  return index >= 0 && rows[index + 4] === end && rows[index + 1] === "[mcp_servers.codex-canary]" &&
+    rows[index + 3].includes("codex-canary.mjs") ? index : -1;
+}
+
+export function readStatuslineNode(file) {
+  if (!fs.existsSync(file)) return null;
+  const rows = fs.readFileSync(file, "utf8").split(/\r?\n/);
+  const index = findManagedBlock(rows);
+  if (index < 0) return null;
+  try {
+    const command = JSON.parse(rows[index + 2].replace(/^command = /, ""));
+    return typeof command === "string" ? command : null;
+  } catch {
+    return null;
+  }
+}
+
+// Point an existing managed block at the current Node.js path.
+export function refreshStatuslineNode(file, nodePath) {
+  const current = readStatuslineNode(file);
+  if (current === null || current === nodePath) return blank;
+  const before = fs.readFileSync(file, "utf8");
+  const rows = before.split(/\r?\n/);
+  rows[findManagedBlock(rows) + 2] = "command = " + JSON.stringify(nodePath);
+  return save(file, before, rows.join(before.includes("\r\n") ? "\r\n" : "\n"));
 }
 
 export function removeStatusline(file) {
   if (!fs.existsSync(file)) return blank;
   const before = fs.readFileSync(file, "utf8");
   const rows = before.split(/\r?\n/);
-  const index = rows.indexOf(begin);
-  if (index < 0 || rows[index + 4] !== end || rows[index + 1] !== "[mcp_servers.codex-canary]" ||
-      !rows[index + 3].includes("codex-canary.mjs")) return blank;
+  const index = findManagedBlock(rows);
+  if (index < 0) return blank;
   rows.splice(index, index + 5 === rows.length - 1 && rows[index + 5] === "" ? 6 : 5);
   const line = rows.indexOf(provider);
   if (line !== -1) rows.splice(line, 1);

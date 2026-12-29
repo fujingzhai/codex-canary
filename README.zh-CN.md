@@ -17,6 +17,9 @@ npx -y codex-canary@latest install
 - `--no-summary-config` 保持原有摘要设置。
 - `--no-skill` 跳过技能安装。
 - `--no-desktop-notify` 关闭系统通知。
+- `--node <路径>` 指定运行钩子的 Node.js，后续安装沿用，`--node auto` 恢复自动选择。
+
+钩子、技能和底栏都以绝对路径调用 Node.js。使用 Homebrew 时，安装器记录 `/opt/homebrew/bin/node` 这类固定链接，执行 `brew upgrade node` 后仍可运行。nvm、fnm 等版本管理器把各版本放在独立目录，建议用 `--node` 指定一个不会随版本删除的路径。所记录的程序不存在时，`status` 和 `report` 会给出警告，重新安装即可修复。
 
 ## 可选的后台复核
 

@@ -14,6 +14,8 @@ You can also ask Codex to run this command for you. **Review the new hooks** in 
 
 The installer copies a standalone runtime to `$CODEX_HOME/codex-canary/runtime`, registers four handlers in `hooks.json` and installs an explicit-only `$codex-canary` skill. The default home is `~/.codex`. It backs up the configuration before changing the top-level `model_reasoning_summary` to `"detailed"`. Add `--no-summary-config` to keep your summary setting, `--no-skill` to skip the skill or `--no-desktop-notify` to disable system alerts. Running install again updates the copied runtime and keeps existing notification preferences.
 
+The hooks, skill and status line call Node.js by absolute path. With Homebrew the installer records the stable link, such as `/opt/homebrew/bin/node`, so the hooks survive `brew upgrade node`. Version managers such as nvm and fnm keep each release in its own folder. Pass `--node <path>` to choose a binary that will stay in place. Later installs reuse that choice until you pass `--node auto`. `status` and `report` warn if the recorded binary is gone, and running install again repairs it.
+
 ## Optional automatic verification
 
 ```sh

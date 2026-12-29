@@ -12,7 +12,13 @@ import {
   readJsonSafe,
   writeJsonAtomic,
 } from "./config.mjs";
-import { configureStatusline, removeStatusline } from "./statusline-config.mjs";
+import { resolveNodePath } from "./node-path.mjs";
+import {
+  configureStatusline,
+  readStatuslineNode,
+  refreshStatuslineNode,
+  removeStatusline,
+} from "./statusline-config.mjs";
 import { buildOpenAiYaml, buildSkillMarkdown } from "./skill-template.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +36,28 @@ function quoteArg(arg) {
 
 export function buildRunnerCommand(nodePath, entryPath) {
   return `${quoteArg(nodePath)} ${quoteArg(entryPath)}`;
+}
+
+// Inverse of quoteArg for the first word of a command.
+function firstArg(command) {
+  const double = command.match(/^"([^"]*)"/);
+  if (double) return double[1];
+  const single = command.match(/^'((?:[^']|'\\'')*)'/);
+  if (single) return single[1].replace(/'\\''/g, "'");
+  return command.split(/\s/, 1)[0];
+}
+
+/**
+ * List Node.js paths that the installed hooks or status line still use but no longer exist.
+ */
+export function findMissingNodePaths(codexHome = getCodexHome()) {
+  const groups = Object.values(readJsonSafe(path.join(codexHome, "hooks.json"), {}).hooks || {}).flat();
+  const recorded = groups
+    .flatMap((group) => (Array.isArray(group?.hooks) ? group.hooks : []))
+    .filter(isCanaryHookEntry)
+    .map((handler) => firstArg(handler.command));
+  recorded.push(readStatuslineNode(path.join(codexHome, "config.toml")));
+  return [...new Set(recorded)].filter((file) => file && path.isAbsolute(file) && !fs.existsSync(file));
 }
 
 /**
@@ -264,20 +292,23 @@ export function installCanary(options = {}) {
   const desktopNotify = options.desktopNotify !== false;
   const onAlertCommand = options.onAlertCommand ?? undefined;
 
+  const cfgPath = getConfigPath(codexHome);
+  const existingCfg = readJsonSafe(cfgPath, {});
+  const { nodePath, pinned } = resolveNodePath(options.node, existingCfg.nodePath);
+
   // 1. Copy permanent self-contained runtime under ~/.codex/codex-canary/runtime/
   const { runtimeDir, entryPath } = syncRuntimeFiles(codexHome);
-  const runnerCmd = buildRunnerCommand(process.execPath, entryPath);
+  const runnerCmd = buildRunnerCommand(nodePath, entryPath);
   const hookCommand = `${runnerCmd} hook`;
 
   // 2. Write/merge config.json (preserving existing user preferences unless overridden)
-  const cfgPath = getConfigPath(codexHome);
-  const existingCfg = readJsonSafe(cfgPath, {});
   const mergedCfg = {
     ...DEFAULT_CONFIG,
     ...existingCfg,
     ...(options.autoVerify !== undefined ? { autoVerify: options.autoVerify } : {}),
     ...(options.desktopNotify !== undefined ? { desktopNotify } : {}),
     ...(onAlertCommand !== undefined ? { onAlertCommand } : {}),
+    nodePath: pinned,
   };
   writeJsonAtomic(cfgPath, mergedCfg);
   migrateAlerts(codexHome, mergedCfg.autoVerify);
@@ -293,8 +324,9 @@ export function installCanary(options = {}) {
     summaryResult = ensureDetailedReasoningSummary(configTomlPath);
   }
 
-  const statuslineResult = options.statusline
-    ? configureStatusline(configTomlPath, codexHome, entryPath) : null;
+  const refreshed = refreshStatuslineNode(configTomlPath, nodePath);
+  const statuslineResult = refreshed.changed ? refreshed : options.statusline
+    ? configureStatusline(configTomlPath, codexHome, entryPath, nodePath) : null;
 
   // 5. Install explicit-only Codex Skill (zero context pollution on normal turns)
   let skillPath = null;
@@ -312,6 +344,7 @@ export function installCanary(options = {}) {
     codexHome,
     runtimeDir,
     entryPath,
+    nodePath,
     runnerCmd,
     configPath: cfgPath,
     autoVerify: mergedCfg.autoVerify,

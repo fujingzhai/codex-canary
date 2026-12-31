@@ -19,10 +19,12 @@ export function renderStatus(home, snapshot) {
   if (pending) {
     const kind = pending === "DEGRADED" ? "Possible fallback" : "Unusual routing";
     label = (state.status !== pending ? "Earlier alert" : kind) + " · $codex-canary ack";
+    if (state.status === "UNAVAILABLE") label = "audit unavailable · " + label;
     return { type: "text", props: { color: pending === "DEGRADED" ? "#ff6157" : "#efb341", weight: "bold" },
       children: ["⚠ Canary · " + label + (model ? " · " + model : "")] };
   }
   if (state?.status === "OK") label = "OK";
+  else if (state?.status === "UNAVAILABLE") label = "audit unavailable";
   else if (state?.status === "CHECKING") label = "checking";
   else if (state?.status === "INCONCLUSIVE") label = "unverified";
   else if (state?.status === "INSUFFICIENT") label = "sampling";

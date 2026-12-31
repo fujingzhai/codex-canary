@@ -242,6 +242,8 @@ export function completeProbe(home, job, result, config, now = Date.now()) {
         clearAlert(doc, now, "audio accepted");
         doc.status = "OK";
       } else if (!doc.pending) doc.status = "INCONCLUSIVE";
+      // A background probe cannot repair a gap in local telemetry.
+      if (doc.failedAt) doc.status = "UNAVAILABLE";
       delete doc.probeEvidence;
       save(home, doc);
     }
@@ -270,14 +272,35 @@ function takeNotice(doc, input) {
   return true;
 }
 
+// Preserve pending incidents, delivery and probe bookkeeping. A failed read
+// is neither a new observation nor evidence that an incident has recovered.
+export function recordAuditFailure(home, id, reason, now) {
+  if (!id) return;
+  transaction(home, () => {
+    const doc = readThread(home, id) || { sessionId: id, pending: null };
+    if (Date.parse(doc.checkedAt || doc.failedAt) > now) return;
+    if (!doc.failedAt) {
+      doc.lastSuccessfulCheck = doc.checkedAt
+        ? { checkedAt: doc.checkedAt, status: doc.status, sequence: doc.sequence }
+        : null;
+    }
+    Object.assign(doc, {
+      status: "UNAVAILABLE", localStatus: "UNAVAILABLE", failedAt: iso(now), checkedAt: null,
+      reasons: [reason], metrics: null, confidence: "none", tier: null, baselineComparison: null,
+    });
+    save(home, doc, true);
+  });
+}
+
 export function recordAudit(home, audit, input, config, now) {
   return transaction(home, () => {
     const id = audit.sessionId || input.session_id;
     const previous = readThread(home, id);
+    if (Date.parse(previous?.failedAt) > now) return { doc: previous, show: false };
     const auto = config.autoVerify === true;
     const old = previous?.version === 3 && previous.accountId === audit.accountId &&
       previous.model === audit.model && previous.autoVerify === auto ? previous : {};
-    if (old.observedAt && (!audit.observedAt || old.observedAt > audit.observedAt)) {
+    if (!old.failedAt && old.observedAt && (!audit.observedAt || old.observedAt > audit.observedAt)) {
       return { doc: old, show: false };
     }
     const doc = {
@@ -291,6 +314,8 @@ export function recordAudit(home, audit, input, config, now) {
       baselineComparison: audit.baselineComparison, pending: old.pending || null,
       autoVerify: auto, status: audit.status, delivery: old.delivery || {},
     };
+    delete doc.failedAt;
+    delete doc.lastSuccessfulCheck;
     const changed = !old.version || old.sequence !== doc.sequence || old.observedAt !== doc.observedAt;
     let probe = null;
     if (audit.status === "OK") {

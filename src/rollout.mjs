@@ -1,69 +1,51 @@
 import fs from "node:fs";
 import path from "node:path";
+import { scanRollout } from "./rollout-reader.mjs";
 
-/**
- * Parse a Codex rollout JSONL file into normalized per-step telemetry.
- * Tolerates trailing partial lines when Codex is actively writing.
- */
+export const MAX_WINDOW_STEPS = 100;
+const liveTail = 3 * MAX_WINDOW_STEPS;
+
 export function parseRolloutFile(filePath, options = {}) {
-  const { targetModels = null } = options;
-  const targetSet =
-    Array.isArray(targetModels) && targetModels.length > 0
-      ? new Set(targetModels)
-      : null;
-
-  let content;
+  const { targetModels, codexHome } = options;
+  const targetSet = Array.isArray(targetModels) && targetModels.length ? new Set(targetModels) : null;
   try {
-    content = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
+    const { state, mtimeMs, paused } = scanRollout(filePath, options,
+      (entries, saved) => parseEntries(entries, saved, targetSet, Boolean(codexHome)));
+    if (paused) return { unavailable: "Still reading the rollout; the next hook will resume" };
+    return {
+      meta: { ...state.meta, path: filePath, fileName: path.basename(filePath), mtimeMs },
+      steps: state.steps,
+      sequence: state.sequence,
+    };
+  } catch (error) {
+    if (!codexHome) return null;
+    // Parse errors can quote private rollout text. Expose only the error class/code.
+    const reason = error instanceof SyntaxError ? "Malformed JSONL record" : "Could not read the rollout";
+    return { unavailable: reason + " (" + (error.code || error.name) + ")" };
   }
+}
 
-  const lines = content.split("\n");
-  let meta = {
-    path: filePath,
-    fileName: path.basename(filePath),
-    sessionId: null,
-    accountId: null,
-    cliVersion: null,
-    originator: null,
-    timestamp: null,
-    planType: null,
-    reasoningSummarySetting: null,
+// Only normalized telemetry crosses the checkpoint boundary. In particular,
+// reasoning items and tool output must never be copied into the cache.
+function parseEntries(entries, saved = {}, targetSet, live) {
+  const meta = saved.meta ?? {
+    sessionId: null, accountId: null, cliVersion: null, originator: null,
+    timestamp: null, planType: null, reasoningSummarySetting: null,
+    duplicates: 0, lastTimestamp: null, rateLimits: null,
   };
+  const steps = saved.steps ?? [];
+  const seenResponses = new Set(saved.responseIds);
+  const modelsSeen = new Set(meta.models);
+  let {
+    currentModel = null, currentEffort = null, turnId = null,
+    summaryCounts = [], totalReasonDur = 0,
+    lastTotal = null, awaitingSnapshot = false,
+    previousModel = null, segment = 0, sequence = 0,
+  } = saved;
 
-  let currentModel = null;
-  let currentEffort = null;
-  let currentSummarySetting = null;
-  let stepReasoningItems = []; // [{ summaryCount, encryptedLen }]
-  let stepReasoningDurationsSec = [];
-  let lastTimestamp = null;
-  let lastRateLimits = null;
-
-  const steps = [];
-  const seenResponses = new Set();
-  let turnId = null;
-  let lastTotal = null;
-  let awaitingSnapshot = false;
-  let duplicates = 0;
-  let segment = 0;
-  let previousModel = null;
-  const modelsSeen = new Set();
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line || line[0] !== "{") continue;
-
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      // Ignore partially flushed line at EOF
-      continue;
-    }
-
+  for (const entry of entries) {
     const tsStr = entry.timestamp || null;
-    if (tsStr) lastTimestamp = tsStr;
+    if (tsStr) meta.lastTimestamp = tsStr;
 
     const type = entry.type;
     const payload = entry.payload;
@@ -80,8 +62,8 @@ export function parseRolloutFile(filePath, options = {}) {
 
     if (type === "turn_context" || (type === "event_msg" && payload.type === "task_started")) {
       if (payload.turn_id && payload.turn_id !== turnId) {
-        stepReasoningItems = [];
-        stepReasoningDurationsSec = [];
+        summaryCounts = [];
+        totalReasonDur = 0;
         turnId = payload.turn_id;
       }
     }
@@ -98,24 +80,13 @@ export function parseRolloutFile(filePath, options = {}) {
       if (ts && typeof ts === "object") {
         if (ts.model) currentModel = ts.model;
         if (ts.reasoning_effort !== undefined) currentEffort = ts.reasoning_effort;
-        if (ts.reasoning_summary) {
-          currentSummarySetting = ts.reasoning_summary;
-          meta.reasoningSummarySetting = ts.reasoning_summary;
-        }
+        if (ts.reasoning_summary) meta.reasoningSummarySetting = ts.reasoning_summary;
       }
       continue;
     }
 
     if (type === "response_item" && ptype === "reasoning") {
-      const summary = Array.isArray(payload.summary) ? payload.summary : [];
-      const encLen =
-        typeof payload.encrypted_content === "string"
-          ? payload.encrypted_content.length
-          : 0;
-      stepReasoningItems.push({
-        summaryCount: summary.length,
-        encryptedLen: encLen,
-      });
+      summaryCounts.push(Array.isArray(payload.summary) ? payload.summary.length : 0);
       continue;
     }
 
@@ -125,7 +96,7 @@ export function parseRolloutFile(filePath, options = {}) {
         const s = Number(payload.started_at_ms);
         const e = Number(payload.completed_at_ms);
         if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
-          stepReasoningDurationsSec.push((e - s) / 1000);
+          totalReasonDur += (e - s) / 1000;
         }
       }
       continue;
@@ -136,7 +107,7 @@ export function parseRolloutFile(filePath, options = {}) {
     const record = type === "token_usage_record" || (type === "event_msg" && ptype === "token_usage_record");
     if (record || (type === "event_msg" && ptype === "token_count")) {
       if (payload.rate_limits && typeof payload.rate_limits === "object") {
-        lastRateLimits = payload.rate_limits;
+        if (!live) meta.rateLimits = payload.rate_limits;
         if (payload.rate_limits.plan_type) {
           meta.planType = payload.rate_limits.plan_type;
         }
@@ -154,7 +125,7 @@ export function parseRolloutFile(filePath, options = {}) {
       if (total != null) lastTotal = total;
       awaitingSnapshot = record;
       if (duplicate) {
-        if (record || total != null && total === lastSnapshotTotal) duplicates++;
+        if (record || total != null && total === lastSnapshotTotal) meta.duplicates++;
         continue;
       }
       if (model !== previousModel) segment++;
@@ -165,21 +136,22 @@ export function parseRolloutFile(filePath, options = {}) {
       if (ot > 0 && rt >= 0 && rt <= ot && model) {
         modelsSeen.add(model);
         if (!targetSet || targetSet.has(model)) {
-          const rItemCount = stepReasoningItems.length;
-          const hasSummary = stepReasoningItems.some((r) => r.summaryCount > 0);
-          const multiSummary = stepReasoningItems.some((r) => r.summaryCount >= 2);
-          const totalReasonDur = stepReasoningDurationsSec.reduce((a, b) => a + b, 0);
+          const rItemCount = summaryCounts.length;
+          const hasSummary = summaryCounts.some(count => count > 0);
+          const multiSummary = summaryCounts.some(count => count >= 2);
           const reasTps =
             rt >= 30 && totalReasonDur >= 0.3 && rt / totalReasonDur <= 100
               ? rt / totalReasonDur : null;
 
           const tsMs = tsStr ? Date.parse(tsStr) : NaN;
+          sequence++;
+          if (live && steps.length >= liveTail * 2) steps.splice(0, liveTail);
           steps.push({
             ts: tsStr,
             tsMs: Number.isFinite(tsMs) ? tsMs : null,
             model, segment, turnId: payload.turn_id || turnId,
             effort: currentEffort || null,
-            summarySetting: currentSummarySetting || null,
+            summarySetting: meta.reasoningSummarySetting,
             ot,
             rt,
             ro: rt / ot,
@@ -193,25 +165,18 @@ export function parseRolloutFile(filePath, options = {}) {
         }
       }
 
-      stepReasoningItems = [];
-      stepReasoningDurationsSec = [];
+      summaryCounts = [];
+      totalReasonDur = 0;
     }
   }
 
-  let mtimeMs = 0;
-  try {
-    mtimeMs = fs.statSync(filePath).mtimeMs;
-  } catch {
-    mtimeMs = Date.now();
-  }
-
-  meta.duplicates = duplicates;
-  meta.lastTimestamp = lastTimestamp;
-  meta.mtimeMs = mtimeMs;
   meta.models = Array.from(modelsSeen);
-  meta.rateLimits = lastRateLimits;
-
-  return { meta, steps };
+  return {
+    meta, steps: live ? steps.slice(-liveTail) : steps, sequence,
+    currentModel, currentEffort, turnId, summaryCounts, totalReasonDur,
+    lastTotal, awaitingSnapshot, previousModel, segment,
+    responseIds: live ? Array.from(seenResponses) : [],
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { findRolloutFiles, parseRolloutFile } from "./rollout.mjs";
+import { findRolloutFiles, MAX_WINDOW_STEPS, parseRolloutFile } from "./rollout.mjs";
 
 export function median(values) {
   if (!values || values.length === 0) return null;
@@ -216,7 +216,7 @@ export function classifyWindow(steps, options = {}) {
 }
 
 export function classifyRecent(steps, config = {}, baseline = null) {
-  const size = Math.max(5, Math.min(100, Math.floor(Number(config.windowSteps) || 20)));
+  const size = Math.max(5, Math.min(MAX_WINDOW_STEPS, Math.floor(Number(config.windowSteps) || 20)));
   const last = steps.at(-1);
   let begin = steps.length;
   while (begin > Math.max(0, steps.length - 3 * size)) {
@@ -232,19 +232,19 @@ export function classifyRecent(steps, config = {}, baseline = null) {
 
 // Keep live hooks independent of other rollouts. Baselines are descriptive
 // only, and are computed by the offline report.
-export function auditActiveSession(_codexHome, currentRolloutPath, config) {
+export function auditActiveSession(codexHome, currentRolloutPath, config, { deadline, nowMs = Date.now() } = {}) {
   const current = parseRolloutFile(currentRolloutPath, {
-    targetModels: config.targetModels,
+    codexHome, deadline, targetModels: config.targetModels,
   });
-  if (!current) {
-    return null;
+  if (!current || current.unavailable) {
+    return { status: "UNAVAILABLE", reasons: [current?.unavailable || "Could not read or parse the rollout"] };
   }
 
   const accountId = current.meta.accountId || null;
   const effective = classifyRecent(current.steps, config);
   const last = current.steps.at(-1);
   return {
-    checkedAt: new Date().toISOString(),
+    checkedAt: new Date(nowMs).toISOString(),
     accountId,
     planType: current.meta.planType,
     sessionId: current.meta.sessionId,
@@ -253,7 +253,7 @@ export function auditActiveSession(_codexHome, currentRolloutPath, config) {
     reasoningSummarySetting: current.meta.reasoningSummarySetting,
     status: effective.status,
     scope: "session",
-    sequence: current.steps.length,
+    sequence: current.sequence,
     model: last?.model || null,
     observedAt: last?.tsMs || null,
     duplicates: current.meta.duplicates,
@@ -280,11 +280,16 @@ export function auditHistory(codexHome, config, options = {}) {
   });
 
   const allParsed = [];
+  let skippedFiles = 0;
   for (const f of files) {
     const parsed = parseRolloutFile(f.path, {
       targetModels: options.allModels ? null : config.targetModels,
     });
-    if (!parsed || parsed.steps.length === 0) continue;
+    if (!parsed) {
+      skippedFiles++;
+      continue;
+    }
+    if (!parsed.steps.length) continue;
     if (accountFilter && parsed.meta.accountId && !parsed.meta.accountId.startsWith(accountFilter)) {
       continue;
     }
@@ -369,6 +374,7 @@ export function auditHistory(codexHome, config, options = {}) {
     generatedAt: new Date().toISOString(),
     days,
     targetModels: config.targetModels,
+    skippedFiles,
     accounts,
     sessions,
   };

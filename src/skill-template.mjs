@@ -41,7 +41,7 @@ Run the installed local runtime directly (no internet needed for offline audits)
 
 ## Guidelines
 
-1. Use \`status --json\` to distinguish local signals, background verification and active alerts. Run a manual probe only on explicit request.
+1. Use \`status --json\` to distinguish local signals, background verification and active alerts. If the audit is \`UNAVAILABLE\`, report the gap and label \`lastSuccessfulCheck\` as historical. Mention any \`skippedFiles\` in offline reports. Run a manual probe only on explicit request.
 2. On request, enable background audio checks with \`${runnerCommand} install --auto-verify\` or disable with \`--no-auto-verify\`. Dismiss the desktop banner locally or use ack to close the stored incident.
 3. Present the metrics clearly (reasoning-to-output ratio \`R/O\`, 0-reasoning skip rate, reasoning tok/s, and any low-token reasoning summary triggers) alongside the verdict.
 `;

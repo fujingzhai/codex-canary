@@ -1,6 +1,6 @@
 import { auditActiveSession } from "./analyzer.mjs";
 import { getCodexHome, loadConfig } from "./config.mjs";
-import { recordAudit, replayAlert, warningText } from "./alerts.mjs";
+import { recordAudit, recordAuditFailure, replayAlert, warningText } from "./alerts.mjs";
 import { queueWork } from "./notify.mjs";
 import { resolveSessionRollout } from "./rollout.mjs";
 
@@ -35,17 +35,22 @@ export function handleHookEvent(hookInput, options = {}) {
     return null;
   }
 
-  const fallback = () => eventName === "Stop" ? replayAlert(codexHome, hookInput) : null;
+  const unavailable = reason => {
+    recordAuditFailure(codexHome, hookInput?.session_id, reason, nowMs);
+    return eventName === "Stop" ? replayAlert(codexHome, hookInput) : null;
+  };
+  // Leave headroom for saving state and returning before Codex's 5s timeout.
+  const deadline = Date.now() + 3000;
   const rolloutPath = resolveSessionRollout(codexHome, {
     transcriptPath: hookInput?.transcript_path,
     sessionId: hookInput?.session_id,
   });
-  if (!rolloutPath) return fallback();
+  if (!rolloutPath) return unavailable("Rollout not found");
 
-  const audit = auditActiveSession(codexHome, rolloutPath, config);
-  if (!audit) return fallback();
+  const audit = auditActiveSession(codexHome, rolloutPath, config, { deadline, nowMs });
+  if (audit.status === "UNAVAILABLE") return unavailable(audit.reasons[0]);
   if (hookInput?.session_id && audit.sessionId && hookInput.session_id !== audit.sessionId) {
-    return null;
+    return unavailable("Rollout belongs to a different session");
   }
 
   const { doc, show, delivery, probe } = recordAudit(codexHome, audit, hookInput, config, nowMs);

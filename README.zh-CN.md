@@ -67,6 +67,10 @@ npx -y codex-canary@latest uninstall
 
 在 Codex 内，`status` 默认读取 `CODEX_THREAD_ID` 指定的会话。外部终端默认显示全局最近一次检测，亦可用 `--latest` 指定。没有会话 ID 时，只有一条待确认记录才会自动选中，存在多条时先用 `status --pending` 查看。卸载移除程序、技能、钩子、托管的底栏配置及状态文件，保留摘要偏好和备份。
 
+实时钩子分块读取会话日志，从上次读完的位置继续。进度保存在 `$CODEX_HOME/codex-canary/state/rollouts/`，只记录解析状态、响应 ID 和近期检测数据，不保存对话或工具输出正文。末行尚未写完时，下次再读。
+
+日志缺失、无法读取、格式损坏或尚未读完时，`status` 显示 **UNAVAILABLE**（退出码 1），不再把上次结果当作当前结论。`status --json` 分列本次失败时间 `failedAt` 和上次成功检测 `lastSuccessfulCheck`（时间、结果、响应序号；没有则为 `null`），未确认告警仍可查看。离线报告始终从头读取，`skippedFiles` 统计读取或解析失败的文件数。报告不完整时退出码为 1，若同时触发降级告警则为 2。
+
 ## 可选的 CLI 常驻底栏
 
 ```sh

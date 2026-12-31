@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import {
-  acknowledge, completeProbe, pendingThreads, readThread, recordAudit,
+  acknowledge, completeProbe, pendingThreads, readThread, recordAudit, recordAuditFailure,
   replayAlert, reportDelivery, retryDelivery, threadPath,
 } from "../src/alerts.mjs";
 import { auditActiveSession, classifyRecent } from "../src/analyzer.mjs";
@@ -60,6 +60,23 @@ test("coalescing requires independent suspicion and only explicit rejection open
   assert.equal(readThread(h, "a").pending, null);
   assert.equal(emit(h, "a", "DEGRADED", 180).probe, null);
   assert.ok(readThread(h, "b").pending);
+});
+test("a late probe cannot mask an unavailable audit or lose the incident", t => {
+  const h = temp(t);
+  const { probe } = emit(h, "a");
+  emit(h, "b");
+  recordAuditFailure(h, "a", "read failed", t0 + 1);
+  completeProbe(h, probe, bad, config, t0 + 2);
+  assert.equal(readThread(h, "a").status, "UNAVAILABLE");
+  assert.equal(readThread(h, "a").pending.verified, true);
+  const pending = readThread(h, "b").pending;
+  recordAuditFailure(h, "b", "read failed", t0 + 3);
+  assert.deepEqual(readThread(h, "b").pending, pending);
+  assert.equal(acknowledge(h, "b").status, "UNAVAILABLE");
+  const next = emit(h, "c", "DEGRADED", 5);
+  recordAuditFailure(h, "c", "read failed", t0 + 6);
+  completeProbe(h, next.probe, good, config, t0 + 7);
+  assert.equal(readThread(h, "c").status, "UNAVAILABLE");
 });
 test("healthy check cached, fresh stronger evidence can interrupt it, no repeated requests", t => {
   const h = temp(t);

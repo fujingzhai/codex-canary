@@ -71,6 +71,7 @@ function formatLocalTime(isoStr) {
 
 function statusBadge(status) {
   switch (status) {
+    case "UNAVAILABLE":
     case "INCONCLUSIVE":
     case "CHECKING":
       return "[" + status + "]";
@@ -87,7 +88,7 @@ function statusBadge(status) {
 
 function exitCodeForStatus(status) {
   if (status === "DEGRADED") return 2;
-  if (["SUSPECT", "INCONCLUSIVE", "CHECKING"].includes(status)) return 1;
+  if (["SUSPECT", "INCONCLUSIVE", "CHECKING", "UNAVAILABLE"].includes(status)) return 1;
   return 0;
 }
 
@@ -139,7 +140,8 @@ Options (verify):
   --json            Output machine-readable JSON
 
 Exit codes (report / status / verify):
-  0 = OK / GENUINE / INSUFFICIENT   1 = SUSPECT   2 = DEGRADED / DOWNGRADED
+  0 = OK / GENUINE / INSUFFICIENT   1 = SUSPECT / uncertain / unavailable / incomplete report
+  2 = DEGRADED / DOWNGRADED
 `);
 }
 
@@ -149,8 +151,11 @@ function printReportText(report) {
   );
   console.log("");
 
+  if (report.skippedFiles) {
+    console.log(`Incomplete report: skipped ${report.skippedFiles} rollout file(s) due to read or parse errors.`);
+  }
   if (report.accounts.length === 0) {
-    console.log("No local Codex sessions found for target model(s).");
+    console.log("No readable local Codex sessions found for target model(s).");
     return;
   }
 
@@ -358,13 +363,19 @@ async function main() {
         "No cached status yet. Run `codex-canary report` for an immediate offline audit, or `codex-canary install` to enable automatic hooks."
       );
     } else {
-      const m = state.metrics || {};
-      console.log(
-        `${statusBadge(state.status)} account=${(state.accountId || "unknown").slice(0, 12)} checked=${state.checkedAt}`
-      );
-      console.log(
-        `  steps=${m.count ?? 0} | R/O=${pct(m.ro)} | 0-reas=${pct(m.zeroReasRate)} | sum=${pct(m.summaryRate)} | lowRT=${m.lowRtSummaryCount ?? 0} | speed=${num(m.reasTpsMedian)} tok/s`
-      );
+      if (state.status === "UNAVAILABLE") {
+        const last = state.lastSuccessfulCheck;
+        console.log(`${statusBadge(state.status)} failed=${state.failedAt}`);
+        console.log("  last successful check: " + (last ? last.checkedAt + " " + last.status : "none"));
+      } else {
+        const m = state.metrics || {};
+        console.log(
+          `${statusBadge(state.status)} account=${(state.accountId || "unknown").slice(0, 12)} checked=${state.checkedAt}`
+        );
+        console.log(
+          `  steps=${m.count ?? 0} | R/O=${pct(m.ro)} | 0-reas=${pct(m.zeroReasRate)} | sum=${pct(m.summaryRate)} | lowRT=${m.lowRtSummaryCount ?? 0} | speed=${num(m.reasTpsMedian)} tok/s`
+        );
+      }
       console.log("  session: " + state.sessionId);
       if (state.autoVerify) {
         console.log("  local=" + state.localStatus + " | probe=" + (state.probeState || "idle"));
@@ -428,7 +439,8 @@ async function main() {
         targetModels: flags.all ? null : config.targetModels,
       });
       if (!parsed) {
-        console.error(`Failed to read rollout file: ${flags.session}`);
+        if (flags.json) console.log(JSON.stringify({ status: "UNAVAILABLE", skippedFiles: 1 }));
+        else console.error(`Failed to read or parse rollout file: ${flags.session}`);
         process.exitCode = 1;
         return;
       }
@@ -469,7 +481,7 @@ async function main() {
       : report.accounts.some((a) => a.status === "SUSPECT")
         ? "SUSPECT"
         : "OK";
-    process.exitCode = exitCodeForStatus(worst);
+    process.exitCode = exitCodeForStatus(worst) || (report.skippedFiles ? 1 : 0);
     return;
   }
 

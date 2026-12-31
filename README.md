@@ -58,6 +58,10 @@ npx -y codex-canary@latest uninstall
 
 `status` uses `CODEX_THREAD_ID` inside Codex and the last global check outside it. Use `--latest` to force the global view. With no thread ID, `ack` selects a pending thread only if there is exactly one. `status --pending` lists the IDs. `report --session` takes a **file path**. Uninstall removes Canary hooks, runtime, skill, managed footer settings and local state. It leaves the summary preference and backups in place.
 
+Live hooks read JSONL in chunks and resume from a local checkpoint under `$CODEX_HOME/codex-canary/state/rollouts/`. Checkpoints store parser state, response IDs and recent telemetry, not conversation or tool text. A partial last line is retried on the next hook.
+
+If the rollout is missing, unreadable, malformed or still being scanned, `status` shows **UNAVAILABLE** (exit 1), not the previous verdict. `status --json` separates `failedAt` from `lastSuccessfulCheck` (time, verdict and sequence, or `null`). Pending alerts remain available. Offline reports always scan from the beginning and count unreadable or malformed files in `skippedFiles`. An incomplete report exits 1 unless a fallback alert takes priority (2).
+
 ## Optional CLI status line
 
 ```sh
